@@ -9,6 +9,8 @@ if (fs.existsSync(envFile)) process.loadEnvFile(envFile);
 const PORT = process.env.PORT || 4321;
 const HOST = process.env.HOST || 'localhost';
 const CLIENT_ID = process.env.CLIENT_ID || '';
+// works with or without https:// and the slash at the end
+const SITE_URL = 'https://' + (process.env.SITE_URL || 'anifeed.luckyc.dev').replace(/^https?:\/\//, '').replace(/\/+$/, '');
 
 const PUBLIC = path.join(__dirname, 'public');
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.svg': 'image/svg+xml' };
@@ -34,6 +36,8 @@ const server = http.createServer((req, res) => {
       res.writeHead(404);
       return res.end('Not found');
     }
+    // link embeds need the full address of the site
+    if (name === '/index.html') data = data.toString().replaceAll('https://anifeed.luckyc.dev', SITE_URL);
     const type = TYPES[path.extname(file)] || 'application/octet-stream';
     res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-cache' });
     res.end(data);

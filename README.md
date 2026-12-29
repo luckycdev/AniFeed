@@ -38,6 +38,7 @@ Copy `.env.example` to `.env`, change what you need, then restart the server. It
 | `PORT` | Port the site runs on, 4321 by default |
 | `HOST` | `localhost` by default, so only your computer can open it. Use `0.0.0.0` to let others connect |
 | `CLIENT_ID` | Your AniList client ID. If it's set, people only have to click Log in |
+| `SITE_URL` | Address of your site, `anifeed.luckyc.dev` by default. Used when the link is posted on Discord |
 
 If you change the port, change the redirect URL in your AniList client to match, like `http://localhost:1234/`, and log in again.
 
@@ -47,7 +48,7 @@ If you change the port, change the redirect URL in your AniList client to match,
 2. Put its client ID in `.env` as `CLIENT_ID`. Never put the client secret in there
 3. Run `node server.js` and point your web server (nginx, Caddy, etc.) at the port, with https
 
-It's only plain files, so you can also host just the `public` folder without Node. In that case put the client ID in `public/config.js`.
+It's only plain files, so you can also host just the `public` folder without Node. In that case put the client ID in `public/config.js` and your address in `public/index.html`.
 
 Visitors then only have to click Log in.
 
