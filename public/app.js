@@ -1,0 +1,1173 @@
+const API = 'https://graphql.anilist.co';
+const $ = id => document.getElementById(id);
+
+let loadId = 0;
+let before; // only load posts older than this time
+let seen = new Set(); // ids already in the feed
+let cards = []; // every post in the feed, in order
+let columns = []; // only used in collage view
+// ids of people anilist said can't get likes right now
+const unlikeable = new Set(JSON.parse(localStorage.getItem('unlikeable') || '[]'));
+let waiting = []; // posts that still need their rating
+let fetching = []; // posts whose rating is loading right now
+let viewedName = ''; // whose posts are showing, empty on the home page
+let homeFeed = null; // the home feed while looking at someone's posts
+const people = new Map(); // users by lowercase name, so most searches don't need a lookup
+const likeChanges = new Map(); // likes changed since loading, by post id
+let limitedUntil = 0;
+let tooFast = false; // blocked for sending too quickly, not for using all of them
+let sendTimes = []; // when the last few requests were or will be sent
+let requestTimes = [];
+let loading = 0; // requests that haven't finished yet
+let limit = JSON.parse(localStorage.getItem('limit') || 'null');
+
+const settings = {
+  scope: 'following',
+  type: 'both',
+  perPage: '50',
+  view: 'list',
+  ratings: false,
+  highlight: true,
+  outline: true,
+  unlikeable: true,
+  ...JSON.parse(localStorage.getItem('settings') || '{}'),
+};
+
+// anilist also blocks you for sending too many at once and doesn't say how many that is.
+// 5 every 5 seconds is a guess that should be safe
+const BURST = 5;
+const BURST_TIME = 5000;
+
+const LIKE_FIELDS = 'isLiked likeCount likes { id name }';
+
+const FEED_QUERY = `
+query ($perPage: Int, $types: [ActivityType], $following: Boolean, $global: Boolean, $userId: Int, $before: Int) {
+  Page(perPage: $perPage) {
+    pageInfo { hasNextPage }
+    activities(sort: ID_DESC, type_in: $types, isFollowing: $following, hasRepliesOrTypeText: $global, userId: $userId, createdAt_lesser: $before) {
+      ... on TextActivity {
+        id type createdAt siteUrl replyCount isLocked text ${LIKE_FIELDS}
+        user { id name siteUrl avatar { medium } }
+      }
+      ... on MessageActivity {
+        id type createdAt siteUrl replyCount isLocked isPrivate text: message ${LIKE_FIELDS}
+        user: messenger { id name siteUrl avatar { medium } }
+        recipient { id name siteUrl }
+      }
+      ... on ListActivity {
+        id type createdAt siteUrl replyCount isLocked status progress ${LIKE_FIELDS}
+        user { id name siteUrl avatar { medium } }
+        media { id siteUrl title { userPreferred } coverImage { medium } }
+      }
+    }
+  }
+}`;
+
+const LIKE_QUERY = `
+mutation ($id: Int, $type: LikeableType) {
+  ToggleLikeV2(id: $id, type: $type) {
+    ... on TextActivity { isLiked likeCount }
+    ... on ListActivity { isLiked likeCount }
+    ... on MessageActivity { isLiked likeCount }
+    ... on ActivityReply { isLiked likeCount }
+  }
+}`;
+
+// score comes back in whatever format that person uses
+const RATINGS_QUERY = `
+query ($page: Int, $users: [Int], $media: [Int]) {
+  Page(page: $page, perPage: 50) {
+    pageInfo { hasNextPage }
+    mediaList(userId_in: $users, mediaId_in: $media, status_in: [COMPLETED, DROPPED, REPEATING], sort: UPDATED_TIME_DESC) {
+      userId mediaId score repeat updatedAt
+      user { mediaListOptions { scoreFormat } }
+    }
+  }
+}`;
+
+const REPLY_FIELDS = `id createdAt text ${LIKE_FIELDS} user { id name siteUrl avatar { medium } }`;
+
+const REPLIES_QUERY = `
+query ($id: Int, $page: Int) {
+  Page(page: $page, perPage: 50) {
+    pageInfo { hasNextPage }
+    activityReplies(activityId: $id) { ${REPLY_FIELDS} }
+  }
+}`;
+
+const SAVE_REPLY_QUERY = `
+mutation ($id: Int, $text: String) {
+  SaveActivityReply(activityId: $id, text: $text) { ${REPLY_FIELDS} }
+}`;
+
+const TYPES = {
+  both: ['TEXT', 'ANIME_LIST', 'MANGA_LIST'],
+  list: ['ANIME_LIST', 'MANGA_LIST'],
+  text: ['TEXT'],
+  messages: ['MESSAGE'],
+};
+
+// ---- api ----
+
+// sends a request and puts it in the log. info is what the log says it was for
+async function api(info, query, variables) {
+  setLoading(1);
+  try {
+    await waitTurn();
+    return await sendAndLog(info, query, variables);
+  } finally {
+    setLoading(-1);
+  }
+}
+
+// makes requests wait if there were a lot of them just now
+function waitTurn() {
+  const now = Date.now();
+  const sendAt = Math.max(now, (sendTimes.at(-BURST) || 0) + BURST_TIME);
+  sendTimes = [...sendTimes, sendAt].slice(-BURST);
+  return new Promise(resolve => setTimeout(resolve, sendAt - now));
+}
+
+async function sendAndLog(info, query, variables) {
+  const time = Date.now();
+  // none left, so don't send it. going over the limit makes anilist block you for longer
+  if (time >= limitedUntil && limit?.left === 0 && time < limit.resetAt) {
+    startLimit(Math.ceil((limit.resetAt - time) / 1000));
+  }
+  if (time < limitedUntil) {
+    addLog({ time, ...info, cost: 0, error: tooFast ? 'Not sent, AniList is blocking requests' : 'Not sent, over the API limit' });
+    throw new Error(limitMessage());
+  }
+  try {
+    const data = await sendRequest(query, variables);
+    addLog({ time, ...info, cost: 1 });
+    return data;
+  } catch (err) {
+    const limitError = tooFast ? 'Sent too many requests too fast' : 'Hit the API limit';
+    addLog({ time, ...info, cost: 1, error: Date.now() < limitedUntil ? limitError : err.message });
+    throw err;
+  }
+}
+
+// spinners next to the requests left and in the log, they show while anything is loading
+function setLoading(change) {
+  loading += change;
+  document.querySelectorAll('.spinner').forEach(spinner => { spinner.hidden = loading === 0; });
+  $('limit').hidden = !limit && loading === 0;
+}
+
+async function sendRequest(query, variables) {
+  const now = Date.now();
+  requestTimes = requestTimes.filter(time => now - time < 60000);
+  requestTimes.push(now);
+
+  let res;
+  try {
+    res = await fetch(API, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: 'Bearer ' + localStorage.getItem('token'),
+      },
+      body: JSON.stringify({ query, variables }),
+    });
+  } catch {
+    // the browser can hide a 429 as a network error, so guess from how many we sent
+    if (navigator.onLine && requestTimes.length >= 25) {
+      startLimit(60, hasSomeLeft());
+      throw new Error(limitMessage());
+    }
+    throw new Error("Couldn't reach AniList. Check your internet, or you might be over the API limit.");
+  }
+
+  if (res.status === 429) {
+    const reset = Number(res.headers.get('X-RateLimit-Reset'));
+    const seconds = Number(res.headers.get('Retry-After')) || Math.ceil(reset - Date.now() / 1000);
+    // it only says when to come back if you used all of them
+    startLimit(seconds > 0 ? seconds : 60, !(seconds > 0) && hasSomeLeft());
+    throw new Error(limitMessage());
+  }
+
+  const left = res.headers.get('X-RateLimit-Remaining');
+  if (left !== null) saveLimit(Number(left), Number(res.headers.get('X-RateLimit-Limit')), now);
+
+  const body = await res.json().catch(() => null);
+  if (body?.errors || !res.ok || !body?.data) {
+    const error = body?.errors?.[0];
+    const reasons = Object.values(error?.validation || {}).flat().join(' ');
+    const message = reasons || error?.message || `AniList returned an error (${res.status})`;
+    if (res.status === 401 || /invalid token|unauthorized/i.test(message)) {
+      logout();
+      showBanner('AniList says your login is no longer valid, log in again.');
+    }
+    throw new Error(message);
+  }
+  return body.data;
+}
+
+// anilist doesn't say when the limit resets, but it's 60s after the first request.
+// if some were used before this page knew about it then this is a guess, and at most 60s
+function saveLimit(left, max, sentAt) {
+  let { start = 0, resetAt = 0 } = limit || {};
+  if (sentAt >= resetAt || left === max - 1) {
+    start = sentAt;
+    resetAt = sentAt + 60000;
+  }
+  limit = { left, max, start, resetAt };
+  localStorage.setItem('limit', JSON.stringify(limit));
+  showLimit();
+}
+
+function showLimit() {
+  showRetry();
+  if (!limit) return;
+  $('limit').hidden = false;
+  const seconds = Math.ceil((limit.resetAt - Date.now()) / 1000);
+  $('limit-text').textContent = seconds > 0
+    ? `${limit.left}/${limit.max} API requests left, resets in ${seconds}s`
+    : `${limit.max}/${limit.max} API requests left`;
+}
+
+// ---- request log ----
+
+// changes a line that is already in the log, for adding the result
+function updateLog(id, changes) {
+  localStorage.setItem('log', JSON.stringify(readLog().map(item => (item.id === id ? { ...item, ...changes } : item))));
+  if ($('log').open) showLog();
+}
+
+function readLog() {
+  return JSON.parse(localStorage.getItem('log') || '[]');
+}
+
+// entries are grouped by the reset they belong to, only the newest 3 groups are kept
+function addLog(entry) {
+  entry.group = limit?.resetAt > entry.time ? limit.start : entry.time;
+  entry.left = limit?.left;
+  const log = [...readLog(), entry];
+  const groups = [...new Set(log.map(item => item.group))].sort((a, b) => b - a).slice(0, 3);
+  localStorage.setItem('log', JSON.stringify(log.filter(item => groups.includes(item.group))));
+  if ($('log').open) showLog();
+}
+
+// for log lines like "Like bob's post", with links to bob and the post
+function logInfo(label, item, what) {
+  return { label, user: item.user.name, userUrl: item.user.siteUrl, what, url: item.siteUrl };
+}
+
+function showLog() {
+  const log = readLog().reverse().sort((a, b) => b.time - a.time);
+  const clock = time => new Date(time).toLocaleTimeString();
+  $('log-list').replaceChildren();
+  if (!log.length) $('log-list').append(el('p', '', 'No requests yet'));
+
+  for (const group of [...new Set(log.map(item => item.group))].sort((a, b) => b - a)) {
+    const items = log.filter(item => item.group === group);
+    const used = items.reduce((total, item) => total + item.cost, 0);
+    const current = limit?.start === group && limit.resetAt > Date.now();
+    $('log-list').append(el('h3', '', `${current ? 'Now' : 'Started ' + clock(group)}, ${used} used`));
+
+    for (const item of items) {
+      const row = el('div', 'log-row');
+      const what = el('div', '', item.label);
+      if (item.user) what.append(' ', link(item.userUrl, item.user), "'s ", link(item.url, item.what));
+      if (item.detail) what.append(el('div', 'log-detail', item.detail));
+      if (item.error) what.append(el('div', 'error', item.error));
+      let cost = item.cost === 1 ? '1 request' : item.cost + ' requests';
+      if (item.left !== undefined) cost += `, ${item.left} left`;
+      row.append(el('span', 'log-time', clock(item.time)), what, el('span', 'log-cost', cost));
+      $('log-list').append(row);
+    }
+  }
+}
+
+$('limit').onclick = () => {
+  showLog();
+  $('log').showModal();
+};
+$('log-close').onclick = () => $('log').close();
+$('log').onclick = event => {
+  if (event.target === $('log')) $('log').close(); // clicked outside of it
+};
+
+function hasSomeLeft() {
+  return limit?.left > 0 && Date.now() < limit.resetAt;
+}
+
+function limitMessage() {
+  const seconds = Math.max(1, Math.ceil((limitedUntil - Date.now()) / 1000));
+  const reason = tooFast ? 'AniList blocked you for sending requests too fast.' : 'You hit the AniList API limit.';
+  return `${reason} Try again in ${seconds}s.`;
+}
+
+// without the seconds, for text that stays on screen
+function failReason(err) {
+  if (Date.now() >= limitedUntil) return err.message;
+  return tooFast ? 'AniList blocked you for sending requests too fast.' : 'You ran out of API requests.';
+}
+
+function startLimit(seconds, fast = false) {
+  limitedUntil = Date.now() + seconds * 1000;
+  tooFast = fast;
+  if (!fast) {
+    const start = limit?.resetAt > Date.now() ? limit.start : Date.now();
+    limit = { left: 0, max: limit?.max || 30, start, resetAt: limitedUntil };
+    localStorage.setItem('limit', JSON.stringify(limit));
+  }
+  showLimit();
+  showBanner(limitMessage());
+  const timer = setInterval(() => {
+    if (Date.now() < limitedUntil) return showBanner(limitMessage());
+    clearInterval(timer);
+    $('banner').hidden = true;
+  }, 1000);
+}
+
+function showBanner(text) {
+  $('banner').textContent = text;
+  $('banner').hidden = false;
+}
+
+// ---- login ----
+
+function redirectUrl() {
+  return location.origin + location.pathname;
+}
+
+// anilist sends you back here with #access_token=...
+function readLoginRedirect() {
+  const hash = new URLSearchParams(location.hash.slice(1));
+  const error = hash.get('error') || new URLSearchParams(location.search).get('error');
+  if (hash.get('access_token')) {
+    localStorage.setItem('token', hash.get('access_token'));
+    localStorage.removeItem('userId');
+    localStorage.removeItem('user');
+  }
+  if (error) showBanner('AniList login failed: ' + error);
+  if (hash.get('access_token') || error) history.replaceState(null, '', location.pathname);
+}
+
+function login(event) {
+  event.preventDefault();
+  const clientId = CLIENT_ID || $('client-id').value.trim();
+  if (!CLIENT_ID) localStorage.setItem('clientId', clientId);
+  location.href = `https://anilist.co/api/v2/oauth/authorize?client_id=${clientId}&response_type=token`;
+}
+
+function logout() {
+  localStorage.removeItem('token');
+  localStorage.removeItem('log');
+  localStorage.removeItem('userId');
+  localStorage.removeItem('user');
+  localStorage.removeItem('unlikeable');
+  unlikeable.clear();
+  likeChanges.clear();
+  homeFeed = null;
+  viewedName = '';
+  history.replaceState(null, '', location.pathname);
+  loadId++;
+  showPage();
+}
+
+function showPage() {
+  const loggedIn = Boolean(localStorage.getItem('token'));
+  $('setup').hidden = loggedIn;
+  $('feed-page').hidden = !loggedIn;
+  $('logout').hidden = !loggedIn;
+  $('search').hidden = !loggedIn;
+  showUser();
+  $('feed').replaceChildren();
+  $('ratings-banner').hidden = true;
+  $('login-note').hidden = !CLIENT_ID;
+  $('own-client').hidden = Boolean(CLIENT_ID);
+  $('client-id').hidden = Boolean(CLIENT_ID);
+  $('client-id').required = !CLIENT_ID;
+  $('redirect').textContent = redirectUrl();
+  $('client-id').value = localStorage.getItem('clientId') || '';
+}
+
+// ---- feed ----
+
+// start over from the newest post
+function loadFeed() {
+  // your messages are the same for both feeds
+  $('scope').disabled = settings.type === 'messages';
+  loadId++;
+  seen = new Set();
+  waiting = [];
+  fetching = [];
+  $('ratings-banner').hidden = true;
+  cards = [];
+  before = undefined;
+  videoObserver.disconnect();
+  layoutFeed();
+  loadMore();
+}
+
+// your name and picture at the top right
+function saveUser(user) {
+  localStorage.setItem('user', JSON.stringify(user));
+  showUser();
+}
+
+function showUser() {
+  const user = JSON.parse(localStorage.getItem('user') || 'null');
+  $('user').hidden = !user;
+  if (!user) return;
+  $('user').href = user.siteUrl;
+  $('user').replaceChildren(image(user.avatar.medium, 'avatar'), el('span', '', user.name));
+}
+
+// needed to load your messages and highlight your posts, only asked once
+async function getUserId() {
+  if (!localStorage.getItem('userId')) {
+    const data = await api({ label: 'Get your account' }, '{ Viewer { id name siteUrl avatar { medium } } }');
+    localStorage.setItem('userId', data.Viewer.id);
+    saveUser(data.Viewer);
+  }
+  return Number(localStorage.getItem('userId'));
+}
+
+async function loadMore() {
+  const id = loadId;
+  const amount = Number(settings.perPage);
+  const messages = settings.type === 'messages';
+  const following = !viewedName && !messages && settings.scope === 'following';
+  const global = !viewedName && !messages && settings.scope === 'global';
+  let types = TYPES[settings.type];
+  // the following feed on anilist has messages in it too
+  if (following && settings.type === 'both') types = [...types, 'MESSAGE'];
+
+  $('more').disabled = true;
+  $('more').hidden = false;
+  $('feed-note').textContent = '';
+
+  const countBefore = cards.length;
+  let loaded = 0;
+  let hasMore = true;
+  try {
+    const userId = await getUserId();
+    const person = viewedName ? await getPerson(viewedName) : null;
+    if (id !== loadId) return;
+    if (person) showProfile(person);
+    // anilist gives 50 at most, so load them one by one and stop if there are no more posts
+    while (loaded < amount && hasMore) {
+      if (id !== loadId) return; // feed was changed or refreshed meanwhile
+      const next = Math.min(loaded + 50, amount);
+      $('more').textContent = amount > 50 ? `Loading ${next}/${amount}...` : 'Loading...';
+      const logId = Date.now();
+      const data = await api({ label: `Load posts, ${next}/${amount}`, id: logId }, FEED_QUERY, {
+        perPage: next - loaded,
+        types,
+        following: following || undefined,
+        global: global || undefined,
+        userId: person?.id ?? (messages ? userId : undefined),
+        before,
+      });
+      if (id !== loadId) return;
+      hasMore = addPosts(data.Page, userId);
+      if (!hasMore) {
+        updateLog(logId, { label: `Load posts, ${cards.length - countBefore}/${amount}`, detail: 'No more posts' });
+      }
+      loaded = next;
+    }
+    $('more').hidden = !hasMore;
+    if (!hasMore) $('feed-note').textContent = seen.size ? 'No more posts' : 'No posts found';
+    $('more').textContent = 'Show more';
+  } catch (err) {
+    if (id !== loadId) return;
+    const start = loaded ? `Only loaded ${loaded}/${amount} posts. ` : "Couldn't load posts. ";
+    $('feed-note').textContent = start + failReason(err);
+    $('more').textContent = loaded ? 'Show more' : 'Try again';
+    $('more').hidden = Boolean(err.noUser);
+    if (err.noUser) $('profile-user').replaceChildren(); // nobody to link to
+  }
+  $('more').disabled = false;
+  loadRatings();
+}
+
+// returns if there are more posts after these
+function addPosts({ activities, pageInfo }, userId) {
+  const items = activities.filter(item => item?.id && item.user);
+  if (!items.length) return false;
+  const fresh = items.filter(item => !seen.has(item.id) && seen.add(item.id));
+  items.forEach(item => people.set(item.user.name.toLowerCase(), item.user));
+  const newCards = fresh.map(makeActivity);
+  cards.push(...newCards);
+  placeCards(newCards);
+
+  // your own posts have your name and picture too, so this keeps them up to date for free
+  const mine = items.find(item => item.user.id === userId);
+  if (mine) saveUser(mine.user);
+
+  // next time ask for posts older than the last one instead of a page number,
+  // so new or deleted posts can't shift anything. the + 1 is for posts made in the same second
+  const oldest = Math.min(...items.map(item => item.createdAt));
+  before = fresh.length ? oldest + 1 : oldest;
+  return pageInfo.hasNextPage;
+}
+
+// ---- someone's posts ----
+
+// the page is #user/name, so the back button and links work
+function nameFromUrl() {
+  const match = location.hash.match(/^#user\/(.+)/);
+  try {
+    return match ? decodeURIComponent(match[1]) : '';
+  } catch {
+    return ''; // broken link
+  }
+}
+
+async function getPerson(name) {
+  const known = people.get(name.toLowerCase());
+  if (known) return known;
+  try {
+    const query = 'query ($name: String) { User(name: $name) { id name siteUrl avatar { medium } } }';
+    const data = await api({ label: `Find user ${name}` }, query, { name });
+    people.set(name.toLowerCase(), data.User);
+    return data.User;
+  } catch (err) {
+    if (!/not found/i.test(err.message)) throw err;
+    const error = new Error(`There is no AniList user named ${name}.`);
+    error.noUser = true;
+    throw error;
+  }
+}
+
+// before the person is found this only knows the name that was searched
+function showProfile(person = people.get(viewedName.toLowerCase())) {
+  $('profile').hidden = !viewedName;
+  $('scope-label').hidden = Boolean(viewedName);
+  $('type').querySelector('[value=messages]').textContent = viewedName ? 'Messages to them' : 'Messages to you';
+  $('profile-user').replaceChildren();
+  $('profile-user').href = person?.siteUrl || 'https://anilist.co/user/' + encodeURIComponent(viewedName);
+  if (person) $('profile-user').append(image(person.avatar.medium, 'avatar'));
+  $('profile-user').append(person?.name || viewedName);
+}
+
+// runs when the address changes
+function showRoute() {
+  const name = nameFromUrl();
+  if (!localStorage.getItem('token') || name === viewedName) return;
+  if (!viewedName) saveHome();
+  viewedName = name;
+  showProfile();
+  window.scrollTo(0, 0);
+  if (name || !restoreHome()) loadFeed();
+}
+
+function goHome(event) {
+  event.preventDefault();
+  if (!viewedName) return window.scrollTo(0, 0);
+  history.pushState(null, '', location.pathname);
+  showRoute();
+}
+
+// keeps the home feed, so going back to it doesn't cost any requests
+function saveHome() {
+  homeFeed = {
+    cards, seen, before,
+    waiting: [...fetching, ...waiting],
+    hasMore: !$('more').hidden,
+    filters: settings.scope + settings.type,
+    top: window.scrollY > 200 ? cards.find(card => card.getBoundingClientRect().bottom > 100) : null,
+  };
+}
+
+// returns false if it has to load again
+function restoreHome() {
+  if (!homeFeed?.cards.length || homeFeed.filters !== settings.scope + settings.type) return false;
+  loadId++;
+  ({ cards, seen, before, waiting } = homeFeed);
+  fetching = [];
+  $('scope').disabled = settings.type === 'messages';
+  $('ratings-banner').hidden = true;
+  $('feed-note').textContent = homeFeed.hasMore ? '' : 'No more posts';
+  $('more').hidden = !homeFeed.hasMore;
+  $('more').disabled = false;
+  $('more').textContent = 'Show more';
+  // things that changed while it was away
+  cards.forEach(card => {
+    card.classList.toggle('unlikeable', unlikeable.has(Number(card.dataset.user)));
+    card.syncLike();
+    card.querySelectorAll('.markdown video').forEach(video => videoObserver.observe(video));
+  });
+  layoutFeed();
+  homeFeed.top?.scrollIntoView();
+  homeFeed = null;
+  loadRatings();
+  return true;
+}
+
+// ---- layout ----
+
+// 1rem in pixels, also the gap between posts
+function remSize() {
+  return parseFloat(getComputedStyle(document.documentElement).fontSize);
+}
+
+// columns are at least 30rem wide
+function columnCount() {
+  const rem = remSize();
+  return Math.max(1, Math.floor(($('feed').clientWidth + rem) / (31 * rem)));
+}
+
+// puts every post in again, for when the view or the number of columns changes
+function layoutFeed() {
+  const collage = settings.view === 'collage';
+  document.body.classList.toggle('collage', collage);
+  columns = [];
+  if (collage) {
+    for (let i = columnCount(); i > 0; i--) columns.push(el('div', 'column'));
+  }
+  $('feed').replaceChildren(...columns);
+  placeCards(cards);
+}
+
+function placeCards(list) {
+  if (!columns.length) {
+    list.forEach(card => { card.style.containIntrinsicHeight = ''; });
+    $('feed').append(...list);
+    return;
+  }
+
+  // measure them all at once, then each one goes in the shortest column
+  const gap = remSize();
+  const heights = columns.map(column => column.offsetHeight);
+  list.forEach(card => card.classList.add('measure'));
+  columns[0].append(...list);
+  const sizes = list.map(card => card.offsetHeight);
+  list.forEach((card, i) => {
+    const shortest = heights.indexOf(Math.min(...heights));
+    heights[shortest] += sizes[i] + gap;
+    columns[shortest].append(card);
+    card.style.containIntrinsicHeight = `auto ${sizes[i]}px`;
+    card.classList.remove('measure');
+  });
+}
+
+window.addEventListener('resize', () => {
+  if (columns.length && columns.length !== columnCount()) layoutFeed();
+});
+
+// ---- ratings ----
+
+const RATED = ['completed', 'rewatched', 'reread', 'dropped'];
+
+// gets the ratings for every post that is waiting for one, usually in 1 request
+async function loadRatings() {
+  if (!settings.ratings || !waiting.length) return;
+  const id = loadId;
+  const posts = waiting;
+  waiting = [];
+  fetching = posts;
+  $('ratings-banner').hidden = true;
+
+  const unique = list => [...new Set(list)];
+  const users = unique(posts.map(post => post.userId));
+  const media = unique(posts.map(post => post.mediaId));
+  // an hour of room in case the times don't line up exactly
+  const oldest = Math.min(...posts.map(post => post.time)) - 3600;
+  let left = posts;
+  let unrated = 0;
+  try {
+    // anilist gives every match between these users and media, not just the ones in the feed.
+    // newest first means the ones we need are at the start and it can stop early
+    for (let page = 1; left.length; page++) {
+      const logId = Date.now();
+      const data = await api({ label: 'Load ratings', id: logId }, RATINGS_QUERY, { page, users, media });
+      if (id !== loadId) return;
+      for (const entry of data.Page.mediaList) {
+        const matches = post => post.userId === entry.userId && post.mediaId === entry.mediaId;
+        left.filter(matches).forEach(post => {
+          if (!entry.score) unrated++;
+          setRating(post, entry);
+        });
+        left = left.filter(post => !matches(post));
+      }
+      fetching = left;
+      const detail = `${posts.length - left.length}/${posts.length} ratings fetched`;
+      updateLog(logId, { detail: unrated ? `${detail}, ${unrated} didn't give a score` : detail });
+
+      const last = data.Page.mediaList.at(-1);
+      if (!data.Page.pageInfo.hasNextPage || !last || last.updatedAt < oldest) break;
+    }
+    left.forEach(clearRating); // private or removed from their list
+    fetching = [];
+  } catch (err) {
+    if (id !== loadId) return;
+    waiting.push(...left);
+    fetching = [];
+    $('ratings-error').textContent = `Couldn't load ${left.length} ${left.length === 1 ? 'rating' : 'ratings'}. ${failReason(err)}`;
+    $('ratings-banner').hidden = false;
+    showRetry();
+  }
+}
+
+function setRating(post, { score, repeat, user }) {
+  clearRating(post);
+  if (!score) return;
+  const format = user.mediaListOptions.scoreFormat;
+  post.node.append(el('span', 'score ' + scoreColor(score, format), scoreText(score, format)));
+  // times they rewatched or reread it, the score is the same one
+  if (repeat && !post.dropped) {
+    post.node.append(' ', el('span', 'repeat', repeat === 1 ? post.again : `${post.again} ${repeat}`));
+  }
+}
+
+function clearRating(post) {
+  post.node.textContent = '';
+  post.node.classList.remove('pending');
+}
+
+// retry only works once the limit has reset
+function showRetry() {
+  const seconds = Math.ceil((limitedUntil - Date.now()) / 1000);
+  $('ratings-retry').disabled = seconds > 0;
+  $('ratings-retry').textContent = seconds > 0 ? `Retry in ${seconds}s` : 'Retry';
+}
+
+$('ratings-retry').onclick = loadRatings;
+$('ratings-close').onclick = () => {
+  waiting.forEach(clearRating); // don't try these again
+  waiting = [];
+  $('ratings-banner').hidden = true;
+};
+
+function scoreColor(score, format) {
+  const max = { POINT_100: 100, POINT_5: 5, POINT_3: 3 }[format] || 10;
+  if (score / max >= 0.75) return 'good';
+  return score / max >= 0.5 ? 'okay' : 'bad';
+}
+
+function scoreText(score, format) {
+  if (format === 'POINT_100') return score + '/100';
+  if (format === 'POINT_5') return score + '★';
+  if (format === 'POINT_3') return ['🙁', '😐', '🙂'][score - 1];
+  return score + '/10';
+}
+
+// videos only load and play while they are on screen
+const videoObserver = new IntersectionObserver(entries => {
+  for (const { target, isIntersecting } of entries) {
+    if (isIntersecting) target.play().catch(() => {});
+    else target.pause();
+  }
+});
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function link(href, text, className) {
+  const a = el('a', className, text);
+  a.href = href;
+  a.target = '_blank';
+  a.rel = 'noopener';
+  return a;
+}
+
+function image(src, className) {
+  const img = el('img', className);
+  img.src = src;
+  img.alt = '';
+  img.loading = 'lazy';
+  return img;
+}
+
+function userPicture(user) {
+  const a = link(user.siteUrl, '', 'avatar-link');
+  a.title = user.name;
+  a.append(image(user.avatar.medium, 'avatar'));
+  return a;
+}
+
+function makeActivity(activity) {
+  const card = el('article', 'activity');
+  const post = el('div', 'post');
+  if (String(activity.user.id) === localStorage.getItem('userId')) card.classList.add('mine');
+  card.dataset.user = activity.user.id;
+  card.classList.toggle('unlikeable', unlikeable.has(activity.user.id));
+  const isText = activity.type !== 'ANIME_LIST' && activity.type !== 'MANGA_LIST';
+  const body = el('div', 'body');
+  const top = el('div', 'top');
+
+  const time = link(activity.siteUrl, timeAgo(activity.createdAt), 'time');
+  time.title = new Date(activity.createdAt * 1000).toLocaleString();
+  const names = el('div', 'names');
+  names.append(link(activity.user.siteUrl, activity.user.name));
+  if (activity.recipient) {
+    names.append('→', link(activity.recipient.siteUrl, activity.recipient.name));
+    if (activity.isPrivate) names.append(el('span', 'private', 'Private'));
+  }
+  top.append(userPicture(activity.user), names, time);
+  body.append(top);
+
+  if (isText) {
+    const text = makeText(activity.text);
+    body.append(text, makeShowAll(text));
+  } else {
+    const line = el('p', 'progress', listText(activity));
+    if (activity.media) {
+      const cover = link(activity.media.siteUrl, '', 'cover-link');
+      cover.title = activity.media.title.userPreferred;
+      cover.append(image(activity.media.coverImage.medium, 'cover'));
+      post.append(cover);
+      const className = activity.type === 'MANGA_LIST' ? 'manga' : '';
+      line.append(link(activity.media.siteUrl, activity.media.title.userPreferred, className));
+      if (RATED.includes(activity.status)) {
+        const rating = el('span', 'rating pending');
+        rating.append(el('span', 'score', 'x/10')); // until the real one loads
+        line.append(' ', rating);
+        waiting.push({
+          userId: activity.user.id,
+          mediaId: activity.media.id,
+          time: activity.createdAt,
+          dropped: activity.status === 'dropped',
+          again: activity.type === 'MANGA_LIST' ? 'reread' : 'rewatch',
+          node: rating,
+        });
+      }
+    }
+    body.append(line);
+  }
+
+  const actions = el('div', 'actions');
+  const error = el('span', 'error');
+  const open = link(activity.siteUrl, '', 'open');
+  open.title = 'Open this post on AniList';
+  open.append(icon('M14 4h6v6M20 4l-9 9M18 14v6H4V6h6'), 'AniList');
+  actions.append(open, makeRepliesButton(activity, card), error);
+  body.append(actions);
+  const like = makeLikeButton(activity, 'ACTIVITY', error);
+  card.syncLike = like.sync;
+  post.append(body, like);
+  card.append(post);
+  return card;
+}
+
+function makeText(markdown) {
+  const text = renderMarkdown(markdown || '');
+  text.className = 'markdown';
+  text.querySelectorAll('video').forEach(video => videoObserver.observe(video));
+  return text;
+}
+
+// long posts are cut off in collage view, this opens them
+function makeShowAll(text) {
+  const button = el('button', 'show-all', 'Show all');
+  button.onclick = () => {
+    const open = text.classList.toggle('open');
+    button.textContent = open ? 'Show less' : 'Show all';
+  };
+  cutObserver.observe(text);
+  return button;
+}
+
+const cutObserver = new ResizeObserver(entries => {
+  for (const { target } of entries) {
+    if (!target.classList.contains('open')) target.classList.toggle('cut', target.scrollHeight > target.clientHeight + 1);
+  }
+});
+
+// "Watched episode 5 of " or "Plans to read "
+function listText({ status, progress }) {
+  const text = status[0].toUpperCase() + status.slice(1);
+  // finished rewatches have a number too, but it's just the episode count
+  return progress && /episode|chapter/.test(status) ? `${text} ${progress} of ` : text + ' ';
+}
+
+// remembers if someone can get likes, and updates all of their posts
+function setUnlikeable(userId, value) {
+  if (unlikeable.has(userId) === value) return;
+  if (value) unlikeable.add(userId);
+  else unlikeable.delete(userId);
+  localStorage.setItem('unlikeable', JSON.stringify([...unlikeable]));
+  cards.filter(card => card.dataset.user === String(userId)).forEach(card => {
+    card.classList.toggle('unlikeable', value);
+  });
+}
+
+// type is ACTIVITY or ACTIVITY_REPLY
+function makeLikeButton(item, type, error) {
+  const button = el('button', 'like');
+  error.setAttribute('role', 'status');
+
+  const update = () => {
+    button.replaceChildren(el('span', 'heart', '♥'), String(item.likeCount));
+    button.classList.toggle('liked', item.isLiked);
+    button.setAttribute('aria-pressed', item.isLiked);
+    button.setAttribute('aria-label', `Like, ${item.likeCount} likes`);
+    button.title = (item.likes || []).map(user => user.name).join('\n');
+  };
+
+  button.onclick = async () => {
+    const action = item.isLiked ? 'unlike' : 'like';
+    const info = logInfo(item.isLiked ? 'Unlike' : 'Like', item, type === 'ACTIVITY' ? 'post' : 'reply');
+    button.disabled = true;
+    error.textContent = '';
+    try {
+      // only change the button to what anilist says it is now
+      const data = await api(info, LIKE_QUERY, { id: item.id, type });
+      if (typeof data.ToggleLikeV2?.isLiked !== 'boolean') throw new Error('AniList returned an empty response.');
+      item.isLiked = data.ToggleLikeV2.isLiked;
+      item.likeCount = data.ToggleLikeV2.likeCount ?? item.likeCount;
+      // anilist doesn't send the list of names back here, so change it ourselves
+      const userId = Number(localStorage.getItem('userId'));
+      item.likes = (item.likes || []).filter(user => user.id !== userId);
+      if (item.isLiked) {
+        item.likes.push({ id: userId, name: 'You' });
+        setUnlikeable(item.user.id, false);
+      }
+      if (type === 'ACTIVITY') {
+        likeChanges.set(item.id, { isLiked: item.isLiked, likeCount: item.likeCount, likes: item.likes });
+      }
+      update();
+    } catch (err) {
+      error.textContent = `Couldn't ${action} this. ${err.message}`;
+      if (/cannot currently receive likes/i.test(err.message)) setUnlikeable(item.user.id, true);
+    }
+    button.disabled = false;
+  };
+
+  // for when the same post was liked somewhere else on the site
+  button.sync = () => {
+    Object.assign(item, likeChanges.get(item.id));
+    update();
+  };
+
+  update();
+  return button;
+}
+
+// ---- replies ----
+
+// opens and closes the replies under a post, they load the first time
+function makeRepliesButton(activity, card) {
+  const button = el('button', 'show-replies');
+  let section;
+
+  const update = () => {
+    button.textContent = `${activity.replyCount} ${activity.replyCount === 1 ? 'reply' : 'replies'}`;
+    button.classList.toggle('has-replies', activity.replyCount > 0);
+    button.setAttribute('aria-expanded', Boolean(section && !section.hidden));
+  };
+
+  button.onclick = () => {
+    if (section) {
+      section.hidden = !section.hidden;
+    } else {
+      section = makeReplies(activity, update);
+      card.append(section);
+    }
+    update();
+  };
+
+  update();
+  return button;
+}
+
+function makeReplies(activity, updateCount) {
+  const section = el('div', 'replies');
+  const list = el('div');
+  const note = el('p', 'error');
+  const more = el('button', '', 'Show more replies');
+  const shown = new Set();
+  let page = 1;
+
+  const add = reply => {
+    if (!reply?.user || shown.has(reply.id)) return;
+    shown.add(reply.id);
+    reply.siteUrl = activity.siteUrl; // replies don't have their own link
+    list.append(makeReply(reply));
+  };
+
+  const load = async () => {
+    more.disabled = true;
+    more.hidden = false;
+    more.textContent = 'Loading...';
+    note.textContent = '';
+    try {
+      const data = await api(logInfo('Load replies on', activity, 'post'), REPLIES_QUERY, { id: activity.id, page });
+      data.Page.activityReplies.forEach(add);
+      page++;
+      more.textContent = 'Show more replies';
+      more.hidden = !data.Page.pageInfo.hasNextPage;
+    } catch (err) {
+      note.textContent = "Couldn't load replies. " + err.message;
+      more.textContent = 'Try again';
+    }
+    more.disabled = false;
+  };
+
+  more.onclick = load;
+  section.append(list, note, more);
+  if (activity.isLocked) {
+    section.append(el('p', '', 'Replies are locked on this post.'));
+  } else {
+    section.append(makeReplyForm(activity, reply => {
+      activity.replyCount++;
+      updateCount();
+      add(reply);
+    }));
+  }
+
+  if (activity.replyCount > 0) load();
+  else more.hidden = true;
+  return section;
+}
+
+function makeReply(reply) {
+  const row = el('div', 'reply');
+  const top = el('div', 'top');
+  const error = el('span', 'error');
+  const time = el('span', 'time', timeAgo(reply.createdAt));
+  time.title = new Date(reply.createdAt * 1000).toLocaleString();
+  top.append(userPicture(reply.user), link(reply.user.siteUrl, reply.user.name, 'name'),
+    time, makeLikeButton(reply, 'ACTIVITY_REPLY', error));
+  row.append(top, makeText(reply.text), error);
+  return row;
+}
+
+function makeReplyForm(activity, onSent) {
+  const form = el('form', 'reply-form');
+  const input = el('textarea');
+  const send = el('button', '', 'Reply');
+  const error = el('span', 'error');
+  input.placeholder = 'Write a reply';
+  input.setAttribute('aria-label', 'Write a reply');
+  input.required = true;
+  input.rows = 2;
+
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (!input.value.trim()) return;
+    send.disabled = true;
+    input.disabled = true;
+    error.textContent = '';
+    try {
+      // emojis are sent as html codes since anilist can break on them
+      const text = input.value.trim().replace(/[\u{10000}-\u{10FFFF}]/gu, char => `&#${char.codePointAt(0)};`);
+      const data = await api(logInfo('Reply to', activity, 'post'), SAVE_REPLY_QUERY, { id: activity.id, text });
+      if (!data.SaveActivityReply) throw new Error('AniList returned an empty response.');
+      onSent(data.SaveActivityReply);
+      input.value = '';
+    } catch (err) {
+      // what you typed stays in the box
+      error.textContent = "Couldn't send your reply. " + err.message;
+    }
+    send.disabled = false;
+    input.disabled = false;
+  };
+
+  form.append(makeToolbar(input), input, send, error);
+  return form;
+}
+
+function timeAgo(seconds) {
+  const diff = Math.max(0, Math.floor(Date.now() / 1000 - seconds));
+  if (diff < 60) return 'just now';
+  if (diff < 3600) return Math.floor(diff / 60) + 'm ago';
+  if (diff < 86400) return Math.floor(diff / 3600) + 'h ago';
+  return Math.floor(diff / 86400) + 'd ago';
+}
+
+// ---- media preview ----
+
+// hovering an anime/manga card shows the whole preview image
+function showPreview(event) {
+  const card = event.target.closest?.('.media-card');
+  const img = card?.querySelector('img');
+  $('preview').hidden = !img;
+  if (!img) return;
+  $('preview').src = img.src;
+  const box = card.getBoundingClientRect();
+  const { offsetWidth: width, offsetHeight: height } = $('preview');
+  const below = box.bottom + 8;
+  $('preview').style.left = Math.max(8, Math.min(box.left, innerWidth - width - 8)) + 'px';
+  $('preview').style.top = (below + height < innerHeight ? below : box.top - height - 8) + 'px';
+}
+
+// ---- start ----
+
+document.addEventListener('mouseover', showPreview);
+document.addEventListener('scroll', () => { $('preview').hidden = true; }, { passive: true });
+
+function setupControl(id, key) {
+  $(id).value = settings[key];
+  $(id).onchange = () => {
+    settings[key] = $(id).value;
+    localStorage.setItem('settings', JSON.stringify(settings));
+    loadFeed();
+  };
+}
+
+if (settings.view === 'grid') settings.view = 'collage'; // old name
+$('view').value = settings.view;
+$('view').onchange = () => {
+  settings.view = $('view').value;
+  localStorage.setItem('settings', JSON.stringify(settings));
+  layoutFeed(); // nothing has to load again
+};
+
+// these only change how loaded posts look
+function setupCheckbox(id, onChange) {
+  $(id).checked = settings[id];
+  $(id).onchange = () => {
+    settings[id] = $(id).checked;
+    localStorage.setItem('settings', JSON.stringify(settings));
+    onChange();
+  };
+  onChange();
+}
+
+setupCheckbox('highlight', () => document.body.classList.toggle('highlight-own', settings.highlight));
+setupCheckbox('outline', () => document.body.classList.toggle('outline-unliked', settings.outline));
+setupCheckbox('unlikeable', () => document.body.classList.toggle('highlight-unlikeable', settings.unlikeable));
+setupCheckbox('ratings', () => {
+  // loaded ratings are only hidden, so turning it back on is free
+  document.body.classList.toggle('hide-ratings', !settings.ratings);
+  $('ratings-banner').hidden = true;
+  loadRatings();
+});
+
+setupControl('scope', 'scope');
+setupControl('type', 'type');
+setupControl('per-page', 'perPage');
+$('login-form').onsubmit = login;
+$('logout').onclick = logout;
+$('more').onclick = loadMore;
+$('refresh').onclick = loadFeed;
+$('logo').onclick = goHome;
+$('home').onclick = goHome;
+$('search').onsubmit = event => {
+  event.preventDefault();
+  const name = $('search-name').value.trim().replace(/^@/, '');
+  if (!name) return;
+  location.hash = 'user/' + encodeURIComponent(name);
+  $('search-name').value = '';
+  $('search-name').blur();
+};
+history.scrollRestoration = 'manual'; // going back scrolls by itself, see restoreHome
+window.addEventListener('popstate', showRoute);
+
+showLimit();
+setInterval(showLimit, 1000);
+// another tab used some requests
+window.addEventListener('storage', event => {
+  if (event.key !== 'limit' || !event.newValue) return;
+  limit = JSON.parse(event.newValue);
+  showLimit();
+});
+readLoginRedirect();
+showPage();
+if (localStorage.getItem('token')) {
+  viewedName = nameFromUrl();
+  showProfile();
+  loadFeed();
+}

@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="script-src 'self'; connect-src https://graphql.anilist.co">
+  <title>AniFeed</title>
+  <link rel="icon" type="image/png" href="favicon.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="top-bar">
+    <header>
+      <h1><a id="logo" href="./" draggable="false"><img src="favicon.png" alt="" draggable="false">AniFeed</a></h1>
+      <form id="search" role="search" hidden>
+        <input id="search-name" type="search" placeholder="Search user" aria-label="Search user" autocomplete="off" required>
+      </form>
+      <button id="limit" title="Show the API request log" hidden>
+        <span class="spinner" role="img" aria-label="Loading" hidden></span>
+        <span id="limit-text"></span>
+      </button>
+      <a id="user" target="_blank" rel="noopener" hidden></a>
+      <button id="logout" title="Log out" aria-label="Log out" hidden>
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M14 3h5a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-5M3 12h12M10 7l5 5-5 5"/>
+        </svg>
+      </button>
+    </header>
+    <div id="banner" role="alert" hidden></div>
+    <div id="ratings-banner" role="alert" hidden>
+      <span id="ratings-error"></span>
+      <button id="ratings-retry">Retry</button>
+      <button id="ratings-close">Close</button>
+    </div>
+  </div>
+
+  <main>
+    <section id="setup" hidden>
+      <h2>Log in with AniList</h2>
+      <p id="login-note">This opens AniList and asks if AniFeed can use your account. Your login is only saved in this browser.</p>
+      <ol id="own-client">
+        <li>Open <a href="https://anilist.co/settings/developer" target="_blank" rel="noopener">AniList developer settings</a> and click "Create New Client".</li>
+        <li>Name it anything, and set the redirect URL to exactly <code id="redirect"></code></li>
+        <li>Save it, then paste the client ID here. You don't need the secret.</li>
+      </ol>
+      <form id="login-form">
+        <input id="client-id" inputmode="numeric" pattern="[0-9]+" placeholder="Client ID" required>
+        <button>Log in</button>
+      </form>
+    </section>
+
+    <section id="feed-page" hidden>
+      <div id="profile" hidden>
+        <button id="home">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 11l9-8 9 8M5 9.5V21h14V9.5M10 21v-7h4v7"/>
+          </svg>
+          Home
+        </button>
+        <a id="profile-user" target="_blank" rel="noopener"></a>
+      </div>
+
+      <div class="controls">
+        <label id="scope-label">Feed
+          <select id="scope">
+            <option value="following">Following</option>
+            <option value="global">Global</option>
+          </select>
+        </label>
+        <label>Show
+          <select id="type">
+            <option value="both">Everything</option>
+            <option value="list">List progress only</option>
+            <option value="text">Text status only</option>
+            <option value="messages">Messages to you</option>
+          </select>
+        </label>
+        <label>Load
+          <select id="per-page">
+            <option>5</option>
+            <option>10</option>
+            <option>25</option>
+            <option>50</option>
+            <option>100</option>
+            <option>200</option>
+          </select>
+        </label>
+        <label>View
+          <select id="view">
+            <option value="list">List</option>
+            <option value="collage">Collage</option>
+          </select>
+        </label>
+        <div class="checks">
+          <label><input id="highlight" type="checkbox"> Highlight own activity</label>
+          <label><input id="outline" type="checkbox"> Outline unliked</label>
+          <label title="Turns red after AniList says someone can't get likes, until a like on them works again"><input id="unlikeable" type="checkbox"> Highlight unlikeable</label>
+          <label title="Shows the score when someone completes, rewatches, rereads or drops something. Costs about 1 extra request each time posts load">
+            <input id="ratings" type="checkbox"> Ratings
+          </label>
+          <button id="refresh">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 3v6h-6M20.5 9A9 9 0 1 0 21 13"/>
+            </svg>
+            Refresh
+          </button>
+        </div>
+      </div>
+
+      <div id="feed"></div>
+
+      <div class="more">
+        <p id="feed-note" role="status"></p>
+        <button id="more">Show more</button>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <a class="button" href="https://github.com/luckycdev/AniFeed" target="_blank" rel="noopener" title="GitHub">
+      <img src="github.svg" alt="GitHub">
+    </a>
+    <a class="button" href="https://discord.gg/HJCMw8ec7M" target="_blank" rel="noopener" title="Discord">
+      <img src="discord.svg" alt="Discord">
+    </a>
+  </footer>
+
+  <dialog id="log" aria-labelledby="log-title">
+    <div class="log-top">
+      <h2 id="log-title">API request log</h2>
+      <button id="log-close">Close</button>
+      <span class="spinner" role="img" aria-label="Loading" hidden></span>
+    </div>
+    <p>Requests AniFeed made in this browser, kept for the last 3 resets. Other AniList apps can use up your limit too, but they won't show here.</p>
+    <div id="log-list"></div>
+  </dialog>
+
+  <img id="preview" alt="" hidden>
+
+  <script src="lib/marked.js"></script>
+  <script src="lib/purify.js"></script>
+  <script src="markdown.js"></script>
+  <script src="toolbar.js"></script>
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
