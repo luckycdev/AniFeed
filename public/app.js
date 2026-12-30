@@ -7,6 +7,7 @@ const HOME = REAL_LINKS ? '/' : location.pathname;
 
 let loadId = 0;
 let before; // only load posts older than this time
+let skip = []; // ids of posts that are already loaded but just inside that time
 let seen = new Set(); // ids already in the feed
 let cards = []; // every post in the feed, in order
 let columns = []; // only used in collage view
@@ -66,11 +67,11 @@ const LIKE_FIELDS = 'isLiked likeCount likes { id name }';
 const FOLLOW_FIELDS = 'id isFollowing isFollower isFollowRequested isLocked';
 
 const FEED_QUERY = `
-query ($perPage: Int, $types: [ActivityType], $following: Boolean, $global: Boolean, $userId: Int, $messengerId: Int, $before: Int, $onProfile: Boolean = false) {
+query ($perPage: Int, $types: [ActivityType], $following: Boolean, $global: Boolean, $userId: Int, $messengerId: Int, $before: Int, $skip: [Int], $onProfile: Boolean = false) {
   person: User(id: $userId) @include(if: $onProfile) { name siteUrl avatar { medium } ${FOLLOW_FIELDS} }
   Page(perPage: $perPage) {
     pageInfo { hasNextPage }
-    activities(sort: ID_DESC, type_in: $types, isFollowing: $following, hasRepliesOrTypeText: $global, userId: $userId, messengerId: $messengerId, createdAt_lesser: $before) {
+    activities(sort: ID_DESC, type_in: $types, isFollowing: $following, hasRepliesOrTypeText: $global, userId: $userId, messengerId: $messengerId, createdAt_lesser: $before, id_not_in: $skip) {
       ... on TextActivity {
         id type createdAt siteUrl replyCount isLocked text ${LIKE_FIELDS}
         user { id name siteUrl avatar { medium } }
@@ -682,6 +683,7 @@ function loadFeed() {
   $('ratings-banner').hidden = true;
   cards = [];
   before = undefined;
+  skip = [];
   videoObserver.disconnect();
   layoutFeed();
   loadMore();
@@ -771,6 +773,7 @@ async function loadMore() {
         ...feedFilters(userId, person),
         perPage: next - loaded,
         before,
+        skip: skip.length ? skip : undefined,
       });
       if (id !== loadId) return;
       if (data.person) updateProfile(data.person);
@@ -893,8 +896,11 @@ function addPosts({ activities, pageInfo }, userId) {
   placeCards(newCards);
 
   // next time ask for posts older than the last one instead of a page number,
-  // so new or deleted posts can't shift anything. the + 1 is for posts made in the same second
+  // so new or deleted posts can't shift anything. the + 1 is for posts made in the same second,
+  // and the ones from that second that are already here get skipped so they don't take up a spot
   const oldest = Math.min(...items.map(item => item.createdAt));
+  const sameSecond = items.filter(item => item.createdAt === oldest).map(item => item.id);
+  skip = before === oldest + 1 ? [...skip, ...sameSecond] : sameSecond;
   before = newCards.length ? oldest + 1 : oldest;
   return pageInfo.hasNextPage;
 }
@@ -914,7 +920,8 @@ function openUser(name) {
 function nameFromUrl() {
   const match = location.hash.match(/^#user\/(.+)/) || (REAL_LINKS && location.pathname.match(/^\/user\/([^/]+)/));
   try {
-    return match ? decodeURIComponent(match[1]) : '';
+    const name = match ? decodeURIComponent(match[1]) : '';
+    return people.get(name.toLowerCase())?.name || name; // with the right capital letters if they're known
   } catch {
     return ''; // broken link
   }
@@ -960,9 +967,10 @@ function showTitle() {
   document.title = title ? `${title} · AniFeed` : 'AniFeed';
 }
 
-// turns #user/name into /user/name
-function fixOldLink() {
-  if (REAL_LINKS && location.hash.startsWith('#user/')) history.replaceState(null, '', userUrl(nameFromUrl()));
+// turns #user/name into /user/name, and fixes capital letters
+function fixLink() {
+  const name = nameFromUrl();
+  if (name && !location.href.endsWith(userUrl(name))) history.replaceState(null, '', userUrl(name));
 }
 
 // before the person is found this only knows the name that was searched
@@ -1026,7 +1034,7 @@ async function toggleFollow() {
 
 // runs when the address changes
 function showRoute() {
-  fixOldLink();
+  fixLink();
   const name = nameFromUrl();
   if (!localStorage.getItem('token') || name === viewedName) return;
   if (!viewedName) saveHome();
@@ -1046,7 +1054,7 @@ function goHome(event) {
 // keeps the home feed, so going back to it doesn't cost any requests
 function saveHome() {
   homeFeed = {
-    cards, seen, before,
+    cards, seen, before, skip,
     waiting: [...fetching, ...waiting],
     hasMore: !$('more').hidden,
     filters: settings.scope + settings.type,
@@ -1060,7 +1068,7 @@ function restoreHome() {
   loadId++;
   setUpcoming(0);
   $('check-new').textContent = 'Check new';
-  ({ cards, seen, before, waiting } = homeFeed);
+  ({ cards, seen, before, skip, waiting } = homeFeed);
   fetching = [];
   $('scope').disabled = ['messages', 'fromYou'].includes(feedType());
   $('ratings-banner').hidden = true;
@@ -1901,7 +1909,7 @@ window.addEventListener('storage', event => {
   showLimit();
 });
 readLoginRedirect();
-fixOldLink();
+fixLink();
 showPage();
 if (localStorage.getItem('token')) {
   viewedName = nameFromUrl();

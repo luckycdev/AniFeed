@@ -13,6 +13,8 @@
 }
 
 body {
+  position: relative;
+  min-height: 100vh;
   margin: 0;
   padding-bottom: 6rem; /* room for the corner buttons */
   background: #0b1622;
@@ -958,6 +960,24 @@ main {
 #more {
   width: 100%;
   padding: 1rem;
+}
+
+/* at the very bottom, in the space next to the corner buttons */
+#made-by {
+  position: absolute;
+  bottom: 1.5rem;
+  left: 1.5rem;
+  margin: 0;
+  font-size: 1.4rem;
+}
+
+#made-by a {
+  color: inherit;
+  text-decoration: underline;
+}
+
+#made-by a:hover {
+  color: #3db4f2;
 }
 
 /* stays in the corner while scrolling */
