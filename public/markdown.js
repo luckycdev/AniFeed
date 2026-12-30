@@ -89,6 +89,12 @@ function renderMarkdown(text) {
     ALLOW_DATA_ATTR: false,
   }));
 
+  // posts can't use the site's own classes to look like a part of it. youtube is from youtubeHtml
+  box.querySelectorAll('[class]').forEach(node => {
+    if (node.matches('a.youtube')) node.className = 'youtube';
+    else node.removeAttribute('class');
+  });
+
   addSpoilers(box, spoilers);
   addMentions(box);
   box.querySelectorAll('a.youtube').forEach(makePlayable);
