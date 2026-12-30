@@ -49,7 +49,7 @@ If you change the port, change the redirect URL in your AniList client to match,
 2. Put its client ID in `.env` as `CLIENT_ID`. Never put the client secret in there
 3. Run `node server.js` and point your web server (nginx, Caddy, etc.) at the port, with https
 
-It's only plain files, so you can also host just the `public` folder without Node. In that case put the client ID in `public/config.js` and your address in `public/index.html`.
+It's only plain files, so you can also host just the `public` folder without Node. In that case put the client ID in `public/config.js` and your address in `public/index.html`. Without Node, links to someone's page are `#user/name` instead of `/user/name`, and their name won't show in link embeds.
 
 Visitors then only have to click Log in.
 

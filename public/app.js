@@ -1,6 +1,10 @@
 const API = 'https://graphql.anilist.co';
 const $ = id => document.getElementById(id);
 
+// server.js adds the base. without it (when only the files are hosted) links to people are #user/name instead
+const REAL_LINKS = Boolean(document.querySelector('base'));
+const HOME = REAL_LINKS ? '/' : location.pathname;
+
 let loadId = 0;
 let before; // only load posts older than this time
 let seen = new Set(); // ids already in the feed
@@ -596,7 +600,7 @@ function showBanner(text) {
 // ---- login ----
 
 function redirectUrl() {
-  return location.origin + location.pathname;
+  return location.origin + HOME;
 }
 
 // anilist sends you back here with #access_token=...
@@ -609,13 +613,18 @@ function readLoginRedirect() {
     localStorage.removeItem('user');
   }
   if (error) showBanner('AniList login failed: ' + error);
-  if (hash.get('access_token') || error) history.replaceState(null, '', location.pathname);
+  if (hash.get('access_token') || error) {
+    const name = sessionStorage.getItem('loginFrom'); // the page you logged in from
+    sessionStorage.removeItem('loginFrom');
+    history.replaceState(null, '', name ? userUrl(name) : HOME);
+  }
 }
 
 function login(event) {
   event.preventDefault();
   const clientId = CLIENT_ID || $('client-id').value.trim();
   if (!CLIENT_ID) localStorage.setItem('clientId', clientId);
+  sessionStorage.setItem('loginFrom', nameFromUrl());
   location.href = `https://anilist.co/api/v2/oauth/authorize?client_id=${clientId}&response_type=token`;
 }
 
@@ -632,7 +641,8 @@ function logout() {
   likeChanges.clear();
   homeFeed = null;
   viewedName = '';
-  history.replaceState(null, '', location.pathname);
+  document.title = 'AniFeed';
+  history.replaceState(null, '', HOME);
   loadId++;
   setUpcoming(0);
   showCounts();
@@ -660,6 +670,7 @@ function showPage() {
 
 // start over from the newest post
 function loadFeed() {
+  showTitle();
   // your messages are the same for both feeds
   $('scope').disabled = ['messages', 'fromYou'].includes(feedType());
   if (cards.length && Date.now() >= limitedUntil && Date.now() >= likesPausedUntil) $('banner').hidden = true;
@@ -818,9 +829,10 @@ async function checkNew() {
 
     items.filter(item => seen.has(item.id)).forEach(updateCard);
     // if the top of the feed is on screen, stay there so you see the new ones
-    const atTop = cards[0].getBoundingClientRect().top > 0;
+    const atTop = $('feed').getBoundingClientRect().top > 0;
     const top = window.scrollY;
     const newCards = makeCards(items, userId);
+    newCards.forEach(removeReplaced);
     cards.unshift(...newCards);
     placeCards(newCards, true);
     if (atTop) window.scrollTo(0, top);
@@ -836,6 +848,23 @@ async function checkNew() {
   $('check-new').textContent = result;
   clearTimeout(checkTimer);
   checkTimer = setTimeout(() => { $('check-new').textContent = 'Check new'; }, 4000);
+}
+
+// "Watched episode 4 - 6" gets replaced by a new "4 - 7" post on anilist when they watch more,
+// so take the old one out
+function removeReplaced({ list }) {
+  if (!list) return;
+  const numbers = progress => progress.split(' - ').map(Number);
+  const [start, end = start] = numbers(list.progress);
+  const old = cards.find(card => {
+    if (!card.list || card.list.userId !== list.userId || card.list.mediaId !== list.mediaId || card.list.status !== list.status) return false;
+    const [oldStart, oldEnd = oldStart] = numbers(card.list.progress);
+    return oldStart === start && oldEnd <= end;
+  });
+  // keep it if a like is still waiting or you're writing a reply
+  if (!old || old.querySelector('.post > .like').disabled || [...old.querySelectorAll('textarea')].some(input => input.value)) return;
+  cards.splice(cards.indexOf(old), 1);
+  old.remove();
 }
 
 // likes that changed on a post that's already in the feed
@@ -872,9 +901,18 @@ function addPosts({ activities, pageInfo }, userId) {
 
 // ---- someone's posts ----
 
-// the page is #user/name, so the back button and links work
+// the page is /user/name or #user/name, so the back button and links work
+function userUrl(name) {
+  return (REAL_LINKS ? '/user/' : '#user/') + encodeURIComponent(name);
+}
+
+function openUser(name) {
+  history.pushState(null, '', userUrl(name));
+  showRoute();
+}
+
 function nameFromUrl() {
-  const match = location.hash.match(/^#user\/(.+)/);
+  const match = location.hash.match(/^#user\/(.+)/) || (REAL_LINKS && location.pathname.match(/^\/user\/([^/]+)/));
   try {
     return match ? decodeURIComponent(match[1]) : '';
   } catch {
@@ -912,6 +950,21 @@ async function getPerson(name) {
   }
 }
 
+// the name of the browser tab
+function showTitle() {
+  const messages = TYPES[feedType()][0] === 'MESSAGE';
+  let title = '';
+  if (viewedName) title = messages ? `${viewedName}'s messages` : viewedName;
+  else if (messages) title = 'Messages';
+  else if (settings.scope === 'global') title = 'Global';
+  document.title = title ? `${title} · AniFeed` : 'AniFeed';
+}
+
+// turns #user/name into /user/name
+function fixOldLink() {
+  if (REAL_LINKS && location.hash.startsWith('#user/')) history.replaceState(null, '', userUrl(nameFromUrl()));
+}
+
 // before the person is found this only knows the name that was searched
 function showProfile(person = people.get(viewedName.toLowerCase())) {
   $('profile').hidden = !viewedName;
@@ -920,6 +973,7 @@ function showProfile(person = people.get(viewedName.toLowerCase())) {
   $('type').querySelector('[value=messages]').textContent = viewedName ? 'Messages to them' : 'Messages to you';
   $('type').querySelector('[value=allMessages]').hidden = Boolean(viewedName);
   $('type').value = feedType();
+  showTitle();
   $('profile-user').replaceChildren();
   $('profile-user').href = person?.siteUrl || 'https://anilist.co/user/' + encodeURIComponent(viewedName);
   if (person) $('profile-user').append(image(person.avatar.medium, 'avatar'));
@@ -932,7 +986,7 @@ function updateProfile(person) {
   rememberPeople([person]);
   if (person.name !== viewedName) {
     viewedName = person.name;
-    history.replaceState(null, '', '#user/' + encodeURIComponent(person.name));
+    history.replaceState(null, '', userUrl(person.name));
   }
   showProfile(person);
   showFollow(person);
@@ -972,6 +1026,7 @@ async function toggleFollow() {
 
 // runs when the address changes
 function showRoute() {
+  fixOldLink();
   const name = nameFromUrl();
   if (!localStorage.getItem('token') || name === viewedName) return;
   if (!viewedName) saveHome();
@@ -984,7 +1039,7 @@ function showRoute() {
 function goHome(event) {
   event.preventDefault();
   if (!viewedName) return window.scrollTo(0, 0);
-  history.pushState(null, '', location.pathname);
+  history.pushState(null, '', HOME);
   showRoute();
 }
 
@@ -1357,6 +1412,9 @@ function makeActivity(activity) {
   body.append(actions);
   const like = makeLikeButton(activity, 'ACTIVITY', error);
   card.activityId = activity.id;
+  if (activity.media && activity.progress) {
+    card.list = { userId: activity.user.id, mediaId: activity.media.id, status: activity.status, progress: activity.progress };
+  }
   card.syncLike = like.sync;
   card.isLiked = () => activity.isLiked;
   post.append(body, like);
@@ -1787,9 +1845,14 @@ function showSuggestions() {
   const users = [people.get(search) || { name: typed }, ...names.map(name => people.get(name))];
   $('suggestions').replaceChildren(...users.map(user => {
     const row = el('a');
-    row.href = '#user/' + encodeURIComponent(user.name);
+    row.href = userUrl(user.name);
     row.append(user.avatar ? image(user.avatar.medium, 'avatar') : el('span', 'avatar'), el('span', '', user.name));
-    row.onclick = closeSearch;
+    row.onclick = event => {
+      if (event.ctrlKey || event.metaKey || event.shiftKey) return; // new tab or window
+      event.preventDefault();
+      closeSearch();
+      openUser(user.name);
+    };
     return row;
   }));
 }
@@ -1823,8 +1886,8 @@ $('search').onsubmit = event => {
   const name = searchedName();
   if (selected) return selected.click();
   if (!name) return;
-  location.hash = 'user/' + encodeURIComponent(name);
   closeSearch();
+  openUser(name);
 };
 history.scrollRestoration = 'manual'; // going back scrolls by itself, see restoreHome
 window.addEventListener('popstate', showRoute);
@@ -1838,6 +1901,7 @@ window.addEventListener('storage', event => {
   showLimit();
 });
 readLoginRedirect();
+fixOldLink();
 showPage();
 if (localStorage.getItem('token')) {
   viewedName = nameFromUrl();
