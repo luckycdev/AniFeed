@@ -7,8 +7,8 @@ An AniList home feed made for liking and reading a lot of posts quickly.
 - Following, Global, or messages left on your profile
 - Filter by list progress or text statuses
 - Search a user to see only their posts
-- Load up to 200 posts at a time, in a list, a collage or a grid
-- Big like buttons, and you can read, like and write replies
+- Load up to 1000 posts at a time, in a list, a collage, or a grid
+- Big like buttons, and you can read, like, and write replies
 - AniList markdown, with cards for anime and manga links
 - Shows how many API requests you have left and when they reset, click it for a log of every request
 - Optional ratings when someone finishes or drops something
@@ -56,7 +56,7 @@ Visitors then only have to click Log in.
 
 - Your browser talks to AniList directly. Your login is only saved in your browser
 - AniList limits how many requests you can make per minute (30 right now). A like, a reply, or opening replies is 1 request. Loading posts is 1 for every 50
-- If you hit the limit, AniFeed tells you how long to wait. A like that fails never shows as liked
+- If you hit the limit, AniFeed tells you how long to wait, and your likes send by themselves after that. A like that fails never shows as liked
 
 Uses [marked](https://github.com/markedjs/marked) and [DOMPurify](https://github.com/cure53/DOMPurify), both are in `public/lib`.
 

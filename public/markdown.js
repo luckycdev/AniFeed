@@ -1,4 +1,4 @@
-// AniList flavoured markdown -> html
+// AniList flavored markdown -> html
 // custom syntax is swapped for placeholders like ⸨3⸩ so marked leaves it alone,
 // then the placeholders get replaced afterwards
 

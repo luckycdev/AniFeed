@@ -16,7 +16,7 @@ const people = new Map(); // users by lowercase name, so most searches don't nee
 const likeChanges = new Map(); // likes changed since loading, by post id
 let limitedUntil = 0;
 let tooFast = false; // blocked for sending too quickly, not for using all of them
-let queue = Promise.resolve(); // requests waiting for their turn
+const queue = []; // requests waiting for their turn
 let nextAt = 0; // when the next request can be sent, if they are waiting
 let loading = 0; // requests that haven't finished yet
 let sending = 0; // requests anilist hasn't answered yet
@@ -129,7 +129,7 @@ async function api(info, query, variables, keepTrying = false) {
   try {
     while (true) {
       while (keepTrying && Date.now() < blockedUntil()) await sleep(500);
-      await waitTurn(info);
+      await waitTurn(info, query === LIKE_QUERY);
       sending++;
       try {
         return await sendAndLog(info, query, variables, keepTrying);
@@ -165,28 +165,43 @@ function maxPerMinute() {
   return (limit?.max || 30) - SPARE;
 }
 
-// every request goes through here one at a time, and waits if there were a lot just now
-function waitTurn(info) {
-  queue = queue.then(async () => {
-    while (true) {
-      const now = Date.now();
-      if (isOld(info) || now < blockedUntil()) break; // won't be sent anyway
+// every request waits here for its turn, so they aren't sent too fast.
+// likes go last, so liking a lot can't use up the requests that loading posts needs
+function waitTurn(info, isLike) {
+  return new Promise(resolve => {
+    queue.push({ info, isLike, resolve });
+    if (queue.length === 1) runQueue();
+  });
+}
+
+async function runQueue() {
+  while (queue.length) {
+    const next = queue.find(item => !item.isLike) || queue[0];
+    const now = Date.now();
+    if (!isOld(next.info) && now >= blockedUntil()) { // those won't be sent anyway
+      if (next.isLike && upcoming) { // the feed is still loading
+        nextAt = 0;
+        await sleep(100);
+        continue;
+      }
       const sent = recentRequests();
       // each request moves this 1 gap further, and it can only be a few gaps ahead
       let paceUntil = Number(localStorage.getItem('paceUntil'));
       if (paceUntil > now + BURST * REQUEST_GAP) paceUntil = 0; // the clock was changed
       const oldest = sent[sent.length - maxPerMinute()];
       nextAt = Math.max(paceUntil - (BURST - 1) * REQUEST_GAP, oldest ? oldest + MINUTE : 0);
-      if (nextAt <= now) {
-        localStorage.setItem('paceUntil', Math.max(paceUntil, now) + REQUEST_GAP);
-        localStorage.setItem('sent', JSON.stringify([...sent, now]));
-        break;
+      if (nextAt > now) {
+        await sleep(Math.min(nextAt - now, 250));
+        continue; // something more important could be waiting now
       }
-      await sleep(Math.min(nextAt - now, 1000));
+      localStorage.setItem('paceUntil', Math.max(paceUntil, now) + REQUEST_GAP);
+      localStorage.setItem('sent', JSON.stringify([...sent, now]));
     }
-    nextAt = 0;
-  });
-  return queue;
+    next.resolve();
+    await sleep(0); // so it's sent before the next one is picked
+    queue.splice(queue.indexOf(next), 1);
+  }
+  nextAt = 0;
 }
 
 async function sendAndLog(info, query, variables, keepTrying) {
@@ -731,11 +746,12 @@ function layoutFeed() {
   placeCards(cards);
 }
 
-// if you can still like this post. waiting likes count as unliked until anilist says they worked
+// if you can still like this post. ones where the like is still waiting don't count,
+// but they do again if it fails
 function isUnliked(card) {
   if (card.classList.contains('unlikeable')) return false;
   if (card.classList.contains('mine') && settings.hideOwn && !viewedName) return false; // hidden
-  return !card.isLiked();
+  return !card.isLiked() && !card.querySelector('.post > .like').disabled;
 }
 
 function showUnliked() {
@@ -743,10 +759,9 @@ function showUnliked() {
   $('unliked').hidden = !settings.countUnliked || !localStorage.getItem('token');
 }
 
-// goes to the newest unliked post, but skips ones where the like is still waiting
+// goes to the newest unliked post
 $('unliked').onclick = () => {
-  const unliked = cards.filter(isUnliked);
-  const card = unliked.find(item => !item.querySelector('.post > .like').disabled) || unliked[0];
+  const card = cards.find(isUnliked);
   if (card) scrollToCard(card);
 };
 
@@ -1076,6 +1091,7 @@ function makeLikeButton(item, type, error) {
     const action = item.isLiked ? 'unlike' : 'like';
     const info = logInfo(item.isLiked ? 'Unlike' : 'Like', item, type === 'ACTIVITY' ? 'post' : 'reply');
     button.disabled = true;
+    showUnliked();
     error.textContent = '';
     try {
       // only change the button to what anilist says it is now
@@ -1092,7 +1108,6 @@ function makeLikeButton(item, type, error) {
       }
       if (type === 'ACTIVITY') {
         likeChanges.set(item.id, { isLiked: item.isLiked, likeCount: item.likeCount, likes: item.likes });
-        showUnliked();
       }
       update();
     } catch (err) {
@@ -1100,6 +1115,7 @@ function makeLikeButton(item, type, error) {
       if (/cannot currently receive likes/i.test(err.message)) setUnlikeable(item.user.id, true);
     }
     button.disabled = false;
+    showUnliked();
   };
 
   // for when the same post was liked somewhere else on the site
