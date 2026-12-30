@@ -16,7 +16,7 @@ const people = new Map(); // users by lowercase name, so most searches don't nee
 const likeChanges = new Map(); // likes changed since loading, by post id
 let limitedUntil = 0;
 let tooFast = false; // blocked for sending too quickly, not for using all of them
-let sendTimes = []; // when the last few requests were or will be sent
+let queue = Promise.resolve(); // requests waiting for their turn
 let requestTimes = [];
 let loading = 0; // requests that haven't finished yet
 let limit = JSON.parse(localStorage.getItem('limit') || 'null');
@@ -30,14 +30,15 @@ const settings = {
   highlight: true,
   outline: true,
   unlikeable: true,
+  hideUnlikeable: false,
   disableLinks: false,
   ...JSON.parse(localStorage.getItem('settings') || '{}'),
 };
 
 // anilist also blocks you for sending too many at once and doesn't say how many that is.
-// 5 every 5 seconds is a guess that should be safe
-const BURST = 5;
-const BURST_TIME = 5000;
+// 3 right away and then 1 every 1.5 seconds is a guess that should be safe
+const BURST = 3;
+const REQUEST_GAP = 1500;
 
 const LIKE_FIELDS = 'isLiked likeCount likes { id name }';
 
@@ -121,12 +122,19 @@ async function api(info, query, variables) {
   }
 }
 
-// makes requests wait if there were a lot of them just now
+// every request goes through here one at a time, and waits if there were a lot just now
 function waitTurn() {
-  const now = Date.now();
-  const sendAt = Math.max(now, (sendTimes.at(-BURST) || 0) + BURST_TIME);
-  sendTimes = [...sendTimes, sendAt].slice(-BURST);
-  return new Promise(resolve => setTimeout(resolve, sendAt - now));
+  queue = queue.then(async () => {
+    if (Date.now() < limitedUntil) return; // won't be sent anyway
+    // saved so refreshing the page or using another tab doesn't skip the wait.
+    // each request moves this 1 gap further, and it can only be a few gaps ahead
+    const maxAhead = (BURST - 1) * REQUEST_GAP;
+    const wait = Number(localStorage.getItem('paceUntil')) - Date.now() - maxAhead;
+    if (wait > 0) await new Promise(resolve => setTimeout(resolve, Math.min(wait, REQUEST_GAP)));
+    const from = Math.max(Number(localStorage.getItem('paceUntil')), Date.now());
+    localStorage.setItem('paceUntil', from + REQUEST_GAP);
+  });
+  return queue;
 }
 
 async function sendAndLog(info, query, variables) {
@@ -155,6 +163,7 @@ function setLoading(change) {
   loading += change;
   document.querySelectorAll('.spinner').forEach(spinner => { spinner.hidden = loading === 0; });
   $('limit').hidden = !limit && loading === 0;
+  showLimit();
 }
 
 async function sendRequest(query, variables) {
@@ -216,8 +225,7 @@ function saveLimit(left, max, sentAt) {
     resetAt = sentAt + 60000;
   }
   limit = { left, max, start, resetAt };
-  localStorage.setItem('limit', JSON.stringify(limit));
-  showLimit();
+  localStorage.setItem('limit', JSON.stringify(limit)); // shows once the request is done
 }
 
 function showLimit() {
@@ -225,9 +233,14 @@ function showLimit() {
   if (!limit) return;
   $('limit').hidden = false;
   const seconds = Math.ceil((limit.resetAt - Date.now()) / 1000);
-  $('limit-text').textContent = seconds > 0
-    ? `${limit.left}/${limit.max} API requests left, resets in ${seconds}s`
-    : `${limit.max}/${limit.max} API requests left`;
+  const left = seconds > 0 ? limit.left : limit.max;
+  // the number in front is how many more you can do, not counting the ones still waiting
+  const canDo = loading ? `(${Math.max(0, left - loading)}) ` : '';
+  $('limit-text').replaceChildren(
+    `${canDo}${left}/${limit.max} `,
+    el('span', '', 'API requests '), // hidden on phones
+    seconds > 0 ? `left, resets in ${seconds}s` : 'left',
+  );
 }
 
 // ---- request log ----
@@ -540,6 +553,7 @@ async function getPerson(name) {
 // before the person is found this only knows the name that was searched
 function showProfile(person = people.get(viewedName.toLowerCase())) {
   $('profile').hidden = !viewedName;
+  document.body.classList.toggle('on-profile', Boolean(viewedName));
   $('scope-label').hidden = Boolean(viewedName);
   $('type').querySelector('[value=messages]').textContent = viewedName ? 'Messages to them' : 'Messages to you';
   $('profile-user').replaceChildren();
@@ -642,9 +656,9 @@ function placeCards(list) {
   const sizes = list.map(card => card.offsetHeight);
   list.forEach((card, i) => {
     const shortest = heights.indexOf(Math.min(...heights));
-    heights[shortest] += sizes[i] + gap;
+    if (sizes[i]) heights[shortest] += sizes[i] + gap; // hidden ones have no height
     columns[shortest].append(card);
-    card.style.containIntrinsicHeight = `auto ${sizes[i]}px`;
+    card.style.containIntrinsicHeight = sizes[i] ? `auto ${sizes[i]}px` : '';
     card.classList.remove('measure');
   });
 }
@@ -1130,6 +1144,11 @@ function setupCheckbox(id, onChange) {
 setupCheckbox('highlight', () => document.body.classList.toggle('highlight-own', settings.highlight));
 setupCheckbox('outline', () => document.body.classList.toggle('outline-unliked', settings.outline));
 setupCheckbox('unlikeable', () => document.body.classList.toggle('highlight-unlikeable', settings.unlikeable));
+setupCheckbox('hideUnlikeable', () => {
+  document.body.classList.toggle('hide-unlikeable', settings.hideUnlikeable);
+  $('unlikeable').disabled = settings.hideUnlikeable; // nothing to highlight
+  layoutFeed(); // so collage doesn't have gaps
+});
 setupCheckbox('disableLinks', () => {}); // checked when something is clicked
 setupCheckbox('ratings', () => {
   // loaded ratings are only hidden, so turning it back on is free
