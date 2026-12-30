@@ -63,7 +63,7 @@ const FOLLOW_FIELDS = 'id isFollowing isFollower isFollowRequested isLocked';
 
 const FEED_QUERY = `
 query ($perPage: Int, $types: [ActivityType], $following: Boolean, $global: Boolean, $userId: Int, $messengerId: Int, $before: Int, $onProfile: Boolean = false) {
-  person: User(id: $userId) @include(if: $onProfile) { ${FOLLOW_FIELDS} }
+  person: User(id: $userId) @include(if: $onProfile) { name siteUrl avatar { medium } ${FOLLOW_FIELDS} }
   Page(perPage: $perPage) {
     pageInfo { hasNextPage }
     activities(sort: ID_DESC, type_in: $types, isFollowing: $following, hasRepliesOrTypeText: $global, userId: $userId, messengerId: $messengerId, createdAt_lesser: $before) {
@@ -762,7 +762,7 @@ async function loadMore() {
         before,
       });
       if (id !== loadId) return;
-      if (data.person) showFollow(data.person);
+      if (data.person) updateProfile(data.person);
       hasMore = addPosts(data.Page, userId);
       if (!hasMore) {
         updateLog(logId, { label: `Load posts, ${cards.length - countBefore}/${amount}`, detail: 'No more posts' });
@@ -809,7 +809,7 @@ async function checkNew() {
         before: newestBefore,
       });
       if (id !== loadId) return;
-      if (data.person) showFollow(data.person);
+      if (data.person) updateProfile(data.person);
       const page = data.Page.activities.filter(item => item?.id && item.user);
       items.push(...page.filter(item => !items.some(other => other.id === item.id)));
       caughtUp = !data.Page.pageInfo.hasNextPage || page.some(item => seen.has(item.id));
@@ -884,10 +884,13 @@ function nameFromUrl() {
 
 // only the newest 3000 are kept
 function rememberPeople(users) {
+  const savedNames = new Map([...people].map(([key, user]) => [user.id, key]));
   for (const user of users) {
     if (!user?.avatar) continue;
     const { id, name, siteUrl, avatar } = user;
+    people.delete(savedNames.get(id)); // they could have a new name now
     people.delete(name.toLowerCase()); // so it goes to the end
+    savedNames.set(id, name.toLowerCase());
     people.set(name.toLowerCase(), { id, name, siteUrl, avatar });
   }
   localStorage.setItem('people', JSON.stringify([...people.values()].slice(-3000)));
@@ -922,6 +925,17 @@ function showProfile(person = people.get(viewedName.toLowerCase())) {
   if (person) $('profile-user').append(image(person.avatar.medium, 'avatar'));
   $('profile-user').append(person?.name || viewedName);
   if (!person || follow?.id !== person.id) showFollow(null); // not known yet
+}
+
+// their name and picture could have changed since they were saved
+function updateProfile(person) {
+  rememberPeople([person]);
+  if (person.name !== viewedName) {
+    viewedName = person.name;
+    history.replaceState(null, '', '#user/' + encodeURIComponent(person.name));
+  }
+  showProfile(person);
+  showFollow(person);
 }
 
 function showFollow(user) {
