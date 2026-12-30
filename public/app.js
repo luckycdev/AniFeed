@@ -12,7 +12,8 @@ let waiting = []; // posts that still need their rating
 let fetching = []; // posts whose rating is loading right now
 let viewedName = ''; // whose posts are showing, empty on the home page
 let homeFeed = null; // the home feed while looking at someone's posts
-const people = new Map(); // users by lowercase name, so most searches don't need a lookup
+// users by lowercase name, newest last. for search suggestions, and so most searches don't need a lookup
+const people = new Map(JSON.parse(localStorage.getItem('people') || '[]').map(user => [user.name.toLowerCase(), user]));
 const likeChanges = new Map(); // likes changed since loading, by post id
 let limitedUntil = 0;
 let likesPausedUntil = 0; // anilist has its own limit for likes, everything else still works
@@ -68,7 +69,7 @@ query ($perPage: Int, $types: [ActivityType], $following: Boolean, $global: Bool
       ... on MessageActivity {
         id type createdAt siteUrl replyCount isLocked isPrivate text: message ${LIKE_FIELDS}
         user: messenger { id name siteUrl avatar { medium } }
-        recipient { id name siteUrl }
+        recipient { id name siteUrl avatar { medium } }
       }
       ... on ListActivity {
         id type createdAt siteUrl replyCount isLocked status progress ${LIKE_FIELDS}
@@ -607,6 +608,8 @@ function logout() {
   localStorage.removeItem('token');
   localStorage.removeItem('log');
   localStorage.removeItem('likeTimes');
+  localStorage.removeItem('people');
+  people.clear();
   localStorage.removeItem('userId');
   localStorage.removeItem('user');
   localStorage.removeItem('unlikeable');
@@ -826,7 +829,7 @@ function updateCard({ id, isLiked, likeCount, likes }) {
 
 // skips posts that are already in the feed
 function makeCards(items, userId) {
-  items.forEach(item => people.set(item.user.name.toLowerCase(), item.user));
+  rememberPeople(items.flatMap(item => [item.recipient, item.user]));
   // your own posts have your name and picture too, so this keeps them up to date for free
   const mine = items.find(item => item.user.id === userId);
   if (mine) saveUser(mine.user);
@@ -860,13 +863,24 @@ function nameFromUrl() {
   }
 }
 
+// only the newest 3000 are kept
+function rememberPeople(users) {
+  for (const user of users) {
+    if (!user?.avatar) continue;
+    const { id, name, siteUrl, avatar } = user;
+    people.delete(name.toLowerCase()); // so it goes to the end
+    people.set(name.toLowerCase(), { id, name, siteUrl, avatar });
+  }
+  localStorage.setItem('people', JSON.stringify([...people.values()].slice(-3000)));
+}
+
 async function getPerson(name) {
   const known = people.get(name.toLowerCase());
   if (known) return known;
   try {
     const query = 'query ($name: String) { User(name: $name) { id name siteUrl avatar { medium } } }';
     const data = await api({ label: `Find user ${name}` }, query, { name });
-    people.set(name.toLowerCase(), data.User);
+    rememberPeople([data.User]);
     return data.User;
   } catch (err) {
     if (!/not found/i.test(err.message)) throw err;
@@ -1449,6 +1463,7 @@ function makeReplies(activity, updateCount) {
     note.textContent = '';
     try {
       const { activityReplies, pageInfo } = await getPage(page);
+      rememberPeople(activityReplies.map(reply => reply?.user));
       activityReplies.forEach(add);
       page++;
       more.textContent = 'Show more replies';
@@ -1690,13 +1705,59 @@ $('feed').addEventListener('auxclick', blockLink);
 
 $('logo').onclick = goHome;
 $('home').onclick = goHome;
-$('search').onsubmit = event => {
-  event.preventDefault();
-  const name = $('search-name').value.trim().replace(/^@/, '');
-  if (!name) return;
-  location.hash = 'user/' + encodeURIComponent(name);
+function searchedName() {
+  return $('search-name').value.trim().replace(/^@/, '');
+}
+
+// suggests people who are already known, so it's free. what you typed is always first
+function showSuggestions() {
+  const typed = searchedName();
+  const search = typed.toLowerCase();
+  const names = [...people.keys()].filter(name => name.includes(search) && name !== search).sort();
+  $('suggestions').hidden = !typed;
+  $('suggestions').scrollTop = 0;
+  if (!typed) return;
+  const users = [people.get(search) || { name: typed }, ...names.map(name => people.get(name))];
+  $('suggestions').replaceChildren(...users.map(user => {
+    const row = el('a');
+    row.href = '#user/' + encodeURIComponent(user.name);
+    row.append(user.avatar ? image(user.avatar.medium, 'avatar') : el('span', 'avatar'), el('span', '', user.name));
+    row.onclick = closeSearch;
+    return row;
+  }));
+}
+
+function closeSearch() {
   $('search-name').value = '';
   $('search-name').blur();
+  $('suggestions').hidden = true;
+}
+
+$('search-name').oninput = showSuggestions;
+$('search-name').onfocus = showSuggestions;
+$('search-name').onblur = () => { $('suggestions').hidden = true; };
+$('suggestions').onmousedown = event => event.preventDefault(); // or it closes before the click
+$('search-name').onkeydown = event => {
+  if (event.key === 'Escape') $('suggestions').hidden = true;
+  if (!['ArrowDown', 'ArrowUp'].includes(event.key) || $('suggestions').hidden) return;
+  event.preventDefault();
+  const rows = [...$('suggestions').children];
+  const current = rows.findIndex(row => row.classList.contains('selected'));
+  const next = event.key === 'ArrowDown' ? current + 1 : current - 1;
+  rows[current]?.classList.remove('selected');
+  // going past the end goes back to what you typed
+  const selected = rows[next === -2 ? rows.length - 1 : next];
+  selected?.classList.add('selected');
+  selected?.scrollIntoView({ block: 'nearest' });
+};
+$('search').onsubmit = event => {
+  event.preventDefault();
+  const selected = $('suggestions').hidden ? null : $('suggestions').querySelector('.selected');
+  const name = searchedName();
+  if (selected) return selected.click();
+  if (!name) return;
+  location.hash = 'user/' + encodeURIComponent(name);
+  closeSearch();
 };
 history.scrollRestoration = 'manual'; // going back scrolls by itself, see restoreHome
 window.addEventListener('popstate', showRoute);
