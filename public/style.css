@@ -204,8 +204,13 @@ header h1 img {
 }
 
 /* room for missing digits, so the search box doesn't move */
+#unliked::before,
 #limit::before {
   content: attr(data-space);
+  display: inline-block; /* so it doesn't get underlined */
+}
+
+#limit::before {
   margin-right: -0.6rem;
 }
 
@@ -221,6 +226,10 @@ header h1 img {
 #limit:hover {
   background: none;
   color: #3db4f2;
+}
+
+#unliked:hover,
+#limit:hover #limit-text {
   text-decoration: underline;
 }
 
@@ -335,6 +344,7 @@ header h1 img {
 #ratings-banner {
   padding: 1rem 2rem;
   background: #a3303f;
+  border-bottom: 2px solid #5e1722;
   color: white;
   text-align: center;
 }
@@ -345,11 +355,6 @@ header h1 img {
   justify-content: center;
   align-items: center;
   gap: 1rem;
-}
-
-/* line between them when both are showing */
-#banner:not([hidden]) + #ratings-banner {
-  border-top: 1px solid #c25562;
 }
 
 main {
@@ -400,7 +405,12 @@ main {
 .controls button {
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: 0.7rem;
+}
+
+#check-new {
+  min-width: 13rem; /* so nothing moves when the text changes */
   margin-left: auto;
 }
 
@@ -1062,6 +1072,14 @@ footer {
 
   #user span {
     display: none;
+  }
+
+  .checks {
+    flex-wrap: wrap;
+  }
+
+  .boxes {
+    flex-basis: 100%;
   }
 
   #limit-text span {

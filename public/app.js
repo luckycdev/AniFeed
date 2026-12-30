@@ -162,6 +162,12 @@ function recentRequests(time = MINUTE) {
   return JSON.parse(localStorage.getItem('sent') || '[]').filter(at => at <= now && now - at < time);
 }
 
+// for the log, to find out what the hidden limit is
+function sentCounts() {
+  const count = seconds => recentRequests(seconds * 1000).length;
+  return `Sent ${count(10)} in 10s, ${count(60)} in 1m, ${count(120)} in 2m, ${count(300)} in 5m, ${count(600)} in 10m`;
+}
+
 function maxPerMinute() {
   return (limit?.max || 30) - SPARE;
 }
@@ -222,11 +228,7 @@ async function sendAndLog(info, query, variables, keepTrying) {
     return data;
   } catch (err) {
     const reason = tooFast ? 'Sent too many requests too fast' : 'Hit the API limit';
-    // how much was sent before it, to find out what the hidden limit is
-    const count = seconds => recentRequests(seconds * 1000).length;
-    const detail = err.limited
-      ? `${err.answer}. Sent ${count(10)} in 10s, ${count(60)} in 1m, ${count(120)} in 2m, ${count(300)} in 5m, ${count(600)} in 10m`
-      : undefined;
+    const detail = err.limited ? `${err.answer}. ${sentCounts()}` : undefined;
     addLog({ time, ...info, cost: 1, error: err.limited ? reason : err.message, detail });
     throw err;
   }
@@ -374,7 +376,7 @@ function logInfo(label, item, what) {
 function showLog() {
   const log = readLog().reverse().sort((a, b) => b.time - a.time);
   const clock = time => new Date(time).toLocaleTimeString();
-  $('log-list').replaceChildren();
+  $('log-list').replaceChildren(el('p', '', sentCounts()));
   if (!log.length) $('log-list').append(el('p', '', 'No requests yet'));
 
   for (const group of [...new Set(log.map(item => item.group))].sort((a, b) => b - a)) {
@@ -516,7 +518,9 @@ function showPage() {
 function loadFeed() {
   // your messages are the same for both feeds
   $('scope').disabled = settings.type === 'messages';
+  if (cards.length && Date.now() >= limitedUntil) $('banner').hidden = true;
   loadId++;
+  $('check-new').textContent = 'Check new';
   seen = new Set();
   waiting = [];
   fetching = [];
@@ -552,17 +556,32 @@ async function getUserId() {
   return Number(localStorage.getItem('userId'));
 }
 
-async function loadMore() {
-  const id = loadId;
-  const amount = Number(settings.perPage);
+// what to ask anilist for with the current filters
+function feedFilters(userId, person) {
   const messages = settings.type === 'messages';
   const following = !viewedName && !messages && settings.scope === 'following';
   const global = !viewedName && !messages && settings.scope === 'global';
   let types = TYPES[settings.type];
   // the following feed on anilist has messages in it too
   if (following && settings.type === 'both') types = [...types, 'MESSAGE'];
+  return {
+    types,
+    following: following || undefined,
+    global: global || undefined,
+    userId: person?.id ?? (messages ? userId : undefined),
+  };
+}
 
-  $('more').disabled = true;
+function setFeedBusy(busy) {
+  $('more').disabled = busy;
+  $('check-new').disabled = busy;
+}
+
+async function loadMore() {
+  const id = loadId;
+  const amount = Number(settings.perPage);
+
+  setFeedBusy(true);
   $('more').hidden = false;
   $('feed-note').textContent = '';
 
@@ -585,11 +604,8 @@ async function loadMore() {
       setUpcoming(requestsAfter(next));
       const logId = Date.now();
       const data = await api({ label: `Load posts, ${next}/${amount}`, id: logId, loadId: id }, FEED_QUERY, {
+        ...feedFilters(userId, person),
         perPage: next - loaded,
-        types,
-        following: following || undefined,
-        global: global || undefined,
-        userId: person?.id ?? (messages ? userId : undefined),
         before,
       });
       if (id !== loadId) return;
@@ -610,29 +626,91 @@ async function loadMore() {
     $('more').hidden = Boolean(err.noUser);
     if (err.noUser) $('profile-user').replaceChildren(); // nobody to link to
   }
-  $('more').disabled = false;
+  setFeedBusy(false);
   setUpcoming(0);
   loadRatings();
+}
+
+// adds posts from after the feed was loaded to the top. it loads 50 at a time until it finds one
+// that's already here, so nothing in between gets skipped
+async function checkNew() {
+  if (!cards.length) return loadFeed();
+  const id = loadId;
+  const MOST = 4; // requests
+  const items = [];
+  let newestBefore;
+  let caughtUp = false;
+  let result;
+
+  setFeedBusy(true);
+  $('check-new').textContent = 'Checking...';
+  try {
+    const userId = await getUserId();
+    const person = viewedName ? await getPerson(viewedName) : null;
+    for (let i = 0; i < MOST && !caughtUp; i++) {
+      const data = await api({ label: 'Check for new posts', loadId: id }, FEED_QUERY, {
+        ...feedFilters(userId, person),
+        perPage: 50,
+        before: newestBefore,
+      });
+      if (id !== loadId) return;
+      const page = data.Page.activities.filter(item => item?.id && item.user);
+      items.push(...page.filter(item => !items.some(other => other.id === item.id)));
+      caughtUp = !data.Page.pageInfo.hasNextPage || page.some(item => seen.has(item.id));
+      if (page.length) newestBefore = Math.min(...page.map(item => item.createdAt)) + 1;
+    }
+
+    items.filter(item => seen.has(item.id)).forEach(updateCard);
+    // if the top of the feed is on screen, stay there so you see the new ones
+    const atTop = cards[0].getBoundingClientRect().top > 0;
+    const top = window.scrollY;
+    const newCards = makeCards(items, userId);
+    cards.unshift(...newCards);
+    placeCards(newCards, true);
+    if (atTop) window.scrollTo(0, top);
+    else if (topCard) keepInPlace(topCard);
+    result = newCards.length ? `${newCards.length} new` : 'No new posts';
+    if (!caughtUp) showBanner(`More than ${newCards.length} new posts, so there's a gap after them. Refresh to get all of them.`);
+  } catch (err) {
+    if (id !== loadId) return;
+    result = "Couldn't check";
+  }
+  setFeedBusy(false);
+  loadRatings();
+  $('check-new').textContent = result;
+  clearTimeout(checkTimer);
+  checkTimer = setTimeout(() => { $('check-new').textContent = 'Check new'; }, 4000);
+}
+
+// likes that changed on a post that's already in the feed
+function updateCard({ id, isLiked, likeCount, likes }) {
+  const card = cards.find(item => item.activityId === id);
+  if (!card || card.querySelector('.post > .like').disabled) return;
+  likeChanges.set(id, { isLiked, likeCount, likes });
+  card.syncLike();
+}
+
+// skips posts that are already in the feed
+function makeCards(items, userId) {
+  items.forEach(item => people.set(item.user.name.toLowerCase(), item.user));
+  // your own posts have your name and picture too, so this keeps them up to date for free
+  const mine = items.find(item => item.user.id === userId);
+  if (mine) saveUser(mine.user);
+  return items.filter(item => !seen.has(item.id) && seen.add(item.id)).map(makeActivity);
 }
 
 // returns if there are more posts after these
 function addPosts({ activities, pageInfo }, userId) {
   const items = activities.filter(item => item?.id && item.user);
   if (!items.length) return false;
-  const fresh = items.filter(item => !seen.has(item.id) && seen.add(item.id));
-  items.forEach(item => people.set(item.user.name.toLowerCase(), item.user));
-  const newCards = fresh.map(makeActivity);
+  const newCards = makeCards(items, userId);
   cards.push(...newCards);
   placeCards(newCards);
-
-  // your own posts have your name and picture too, so this keeps them up to date for free
-  const mine = items.find(item => item.user.id === userId);
-  if (mine) saveUser(mine.user);
 
   // next time ask for posts older than the last one instead of a page number,
   // so new or deleted posts can't shift anything. the + 1 is for posts made in the same second
   const oldest = Math.min(...items.map(item => item.createdAt));
-  before = fresh.length ? oldest + 1 : oldest;
+  before = newCards.length ? oldest + 1 : oldest;
   return pageInfo.hasNextPage;
 }
 
@@ -710,13 +788,14 @@ function restoreHome() {
   if (!homeFeed?.cards.length || homeFeed.filters !== settings.scope + settings.type) return false;
   loadId++;
   setUpcoming(0);
+  $('check-new').textContent = 'Check new';
   ({ cards, seen, before, waiting } = homeFeed);
   fetching = [];
   $('scope').disabled = settings.type === 'messages';
   $('ratings-banner').hidden = true;
   $('feed-note').textContent = homeFeed.hasMore ? '' : 'No more posts';
   $('more').hidden = !homeFeed.hasMore;
-  $('more').disabled = false;
+  setFeedBusy(false);
   $('more').textContent = 'Show more';
   // things that changed while it was away
   cards.forEach(card => {
@@ -779,7 +858,9 @@ function showCounts() {
   const digits = String(cards.length).length;
   $('loaded').textContent = `${shown < cards.length ? pad(`(${shown})`, digits + 2) + ' ' : ''}${cards.length} loaded`;
   $('loaded').hidden = !loggedIn;
-  $('unliked').textContent = `${pad(cards.filter(isUnliked).length, digits)} unliked`;
+  const unliked = String(cards.filter(isUnliked).length);
+  $('unliked').textContent = `${unliked} unliked`;
+  $('unliked').dataset.space = pad('', digits - unliked.length);
   $('unliked').hidden = !settings.countUnliked || !loggedIn;
 }
 
@@ -796,32 +877,39 @@ function scrollToCard(card, tries = 5) {
   if (tries > 1) requestAnimationFrame(() => scrollToCard(card, tries - 1));
 }
 
-function placeCards(list) {
+function placeCards(list, atTop = false) {
   showCounts();
   if (!columns.length) {
     list.forEach(card => { card.style.containIntrinsicHeight = ''; });
-    $('feed').append(...list);
+    if (atTop) $('feed').prepend(...list);
+    else $('feed').append(...list);
     return;
   }
 
   // measure them all at once, then each one goes in the shortest column
   const gap = remSize();
-  const heights = columns.map(column => column.offsetHeight);
+  const heights = columns.map(column => (atTop ? 0 : column.offsetHeight));
+  const added = columns.map(() => []);
   list.forEach(card => card.classList.add('measure'));
   columns[0].append(...list);
   const sizes = list.map(card => card.offsetHeight);
   list.forEach((card, i) => {
     const shortest = heights.indexOf(Math.min(...heights));
     if (sizes[i]) heights[shortest] += sizes[i] + gap; // hidden ones have no height
-    columns[shortest].append(card);
+    added[shortest].push(card);
     card.style.containIntrinsicHeight = sizes[i] ? `auto ${sizes[i]}px` : '';
     card.classList.remove('measure');
+  });
+  columns.forEach((column, i) => {
+    if (atTop) column.prepend(...added[i]);
+    else column.append(...added[i]);
   });
 }
 
 // remembers which post is at the top of the screen and where, for when the window changes size
 let topCard = null;
 let scrollTimer;
+let checkTimer;
 let lastWidth = window.innerWidth;
 
 window.addEventListener('scroll', () => {
@@ -1048,6 +1136,7 @@ function makeActivity(activity) {
   actions.append(open, makeRepliesButton(activity, card), error);
   body.append(actions);
   const like = makeLikeButton(activity, 'ACTIVITY', error);
+  card.activityId = activity.id;
   card.syncLike = like.sync;
   card.isLiked = () => activity.isLiked;
   post.append(body, like);
@@ -1361,6 +1450,7 @@ $('login-form').onsubmit = login;
 $('logout').onclick = logout;
 $('more').onclick = loadMore;
 $('refresh').onclick = loadFeed;
+$('check-new').onclick = checkNew;
 
 // auxclick is the middle mouse button
 function blockLink(event) {
