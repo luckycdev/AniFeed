@@ -1386,12 +1386,17 @@ function makeRepliesButton(activity, card) {
     button.setAttribute('aria-expanded', Boolean(section && !section.hidden));
   };
 
-  button.onclick = () => {
+  button.onclick = async () => {
     if (section) {
       section.hidden = !section.hidden;
     } else {
+      // wait for the replies before opening, so they don't push the reply box down
+      button.disabled = true;
+      button.textContent = 'Loading...';
       section = makeReplies(activity, update);
+      await section.loaded;
       card.append(section);
+      button.disabled = false;
     }
     update();
   };
@@ -1404,37 +1409,87 @@ function makeReplies(activity, updateCount) {
   const section = el('div', 'replies');
   const list = el('div');
   const note = el('p', 'error');
+  const buttons = el('div', 'reply-buttons');
   const more = el('button', '', 'Show more replies');
-  const shown = new Set();
+  const refresh = el('button', '', 'Refresh replies');
+  let rows = new Map(); // every reply that is showing, by id
   let page = 1;
 
+  const getPage = async number => {
+    const data = await api(logInfo('Load replies on', activity, 'post'), REPLIES_QUERY, { id: activity.id, page: number });
+    return data.Page;
+  };
+
   const add = reply => {
-    if (!reply?.user || shown.has(reply.id)) return;
-    shown.add(reply.id);
+    if (!reply?.user || rows.has(reply.id)) return;
     reply.siteUrl = activity.siteUrl; // replies don't have their own link
-    list.append(makeReply(reply));
+    rows.set(reply.id, makeReply(reply));
+    list.append(rows.get(reply.id));
   };
 
   const load = async () => {
-    more.disabled = true;
+    more.disabled = refresh.disabled = true;
     more.hidden = false;
     more.textContent = 'Loading...';
     note.textContent = '';
     try {
-      const data = await api(logInfo('Load replies on', activity, 'post'), REPLIES_QUERY, { id: activity.id, page });
-      data.Page.activityReplies.forEach(add);
+      const { activityReplies, pageInfo } = await getPage(page);
+      activityReplies.forEach(add);
       page++;
       more.textContent = 'Show more replies';
-      more.hidden = !data.Page.pageInfo.hasNextPage;
+      more.hidden = !pageInfo.hasNextPage;
     } catch (err) {
       note.textContent = "Couldn't load replies. " + err.message;
       more.textContent = 'Try again';
     }
-    more.disabled = false;
+    more.disabled = refresh.disabled = false;
+  };
+
+  // loads the same pages again, and any new ones if all of them were showing
+  const reload = async () => {
+    const hadAll = more.hidden;
+    more.disabled = refresh.disabled = true;
+    refresh.textContent = 'Loading...';
+    note.textContent = '';
+    try {
+      const replies = [];
+      let next = 1;
+      let hasMore = true;
+      while (hasMore && (next < page || hadAll || next === 1)) {
+        const { activityReplies, pageInfo } = await getPage(next);
+        replies.push(...activityReplies);
+        hasMore = pageInfo.hasNextPage;
+        next++;
+      }
+      const old = rows;
+      rows = new Map();
+      list.replaceChildren();
+      for (const reply of replies) {
+        const row = old.get(reply?.id);
+        // a like is still waiting on this one, so keep it how it is
+        if (row?.querySelector('.like').disabled) {
+          rows.set(reply.id, row);
+          list.append(row);
+        } else {
+          add(reply);
+        }
+      }
+      page = next;
+      more.hidden = !hasMore;
+      more.textContent = 'Show more replies';
+      if (!hasMore) activity.replyCount = rows.size;
+      updateCount();
+    } catch (err) {
+      note.textContent = "Couldn't refresh replies. " + err.message;
+    }
+    refresh.textContent = 'Refresh replies';
+    more.disabled = refresh.disabled = false;
   };
 
   more.onclick = load;
-  section.append(list, note, more);
+  refresh.onclick = reload;
+  buttons.append(more, refresh);
+  section.append(list, note, buttons);
   if (activity.isLocked) {
     section.append(el('p', '', 'Replies are locked on this post.'));
   } else {
@@ -1445,7 +1500,7 @@ function makeReplies(activity, updateCount) {
     }));
   }
 
-  if (activity.replyCount > 0) load();
+  if (activity.replyCount > 0) section.loaded = load();
   else more.hidden = true;
   return section;
 }

@@ -787,6 +787,13 @@ main {
   border-bottom: 1px solid #1f2d3d;
 }
 
+.reply-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  margin-top: 1rem;
+}
+
 .reply-form {
   margin-top: 1.2rem;
 }
