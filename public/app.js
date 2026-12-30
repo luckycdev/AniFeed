@@ -30,6 +30,7 @@ const settings = {
   highlight: true,
   outline: true,
   unlikeable: true,
+  disableLinks: false,
   ...JSON.parse(localStorage.getItem('settings') || '{}'),
 };
 
@@ -1129,6 +1130,7 @@ function setupCheckbox(id, onChange) {
 setupCheckbox('highlight', () => document.body.classList.toggle('highlight-own', settings.highlight));
 setupCheckbox('outline', () => document.body.classList.toggle('outline-unliked', settings.outline));
 setupCheckbox('unlikeable', () => document.body.classList.toggle('highlight-unlikeable', settings.unlikeable));
+setupCheckbox('disableLinks', () => {}); // checked when something is clicked
 setupCheckbox('ratings', () => {
   // loaded ratings are only hidden, so turning it back on is free
   document.body.classList.toggle('hide-ratings', !settings.ratings);
@@ -1143,6 +1145,14 @@ $('login-form').onsubmit = login;
 $('logout').onclick = logout;
 $('more').onclick = loadMore;
 $('refresh').onclick = loadFeed;
+
+// auxclick is the middle mouse button
+function blockLink(event) {
+  if (settings.disableLinks && event.target.closest('a')) event.preventDefault();
+}
+$('feed').addEventListener('click', blockLink);
+$('feed').addEventListener('auxclick', blockLink);
+
 $('logo').onclick = goHome;
 $('home').onclick = goHome;
 $('search').onsubmit = event => {

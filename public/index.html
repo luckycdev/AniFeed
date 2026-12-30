@@ -103,12 +103,15 @@
           </select>
         </label>
         <div class="checks">
-          <label><input id="highlight" type="checkbox"> Highlight own activity</label>
-          <label><input id="outline" type="checkbox"> Outline unliked</label>
-          <label title="Turns red after AniList says someone can't get likes, until a like on them works again"><input id="unlikeable" type="checkbox"> Highlight unlikeable</label>
-          <label title="Shows the score when someone completes, rewatches, rereads or drops something. Costs about 1 extra request each time posts load">
-            <input id="ratings" type="checkbox"> Ratings
-          </label>
+          <div class="boxes">
+            <label><input id="highlight" type="checkbox"> Highlight own activity</label>
+            <label><input id="outline" type="checkbox"> Outline unliked</label>
+            <label title="Turns red after AniList says someone can't get likes, until a like on them works again"><input id="unlikeable" type="checkbox"> Highlight unlikeable</label>
+            <label title="Shows the score when someone completes, rewatches, rereads or drops something. Costs about 1 extra request each time posts load">
+              <input id="ratings" type="checkbox"> Ratings
+            </label>
+            <label title="Clicking names, titles and pictures in posts does nothing, so you can't open them by accident"><input id="disableLinks" type="checkbox"> Disable links</label>
+          </div>
           <button id="refresh">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M21 3v6h-6M20.5 9A9 9 0 1 0 21 13"/>
