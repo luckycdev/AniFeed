@@ -282,8 +282,8 @@ function saveLimit(left, max, sentAt) {
   localStorage.setItem('limit', JSON.stringify(limit)); // shows once the request is done
 }
 
-// shows how many more you can do right now, not counting the ones still waiting.
-// anilist's own number is in the log
+// like (5) 10/30. the 10/30 is from anilist, and the (5) is how many more you can do
+// right now, not counting the ones still waiting
 function showLimit() {
   showRetry();
   if (!limit) return;
@@ -293,8 +293,9 @@ function showLimit() {
   const resetAt = blocked ? limitedUntil : limit.resetAt;
   const sent = recentRequests();
   const max = maxPerMinute();
-  const left = blocked ? 0 : Math.min(resetAt > now ? limit.left : limit.max, max - sent.length + sending);
-  const canDo = Math.max(0, left - loading - upcoming);
+  const left = limit.resetAt > now ? limit.left : limit.max;
+  const free = blocked ? 0 : Math.min(left, max - sent.length + sending);
+  const canDo = Math.max(0, free - loading - upcoming);
 
   // when the next one can be sent, if there were too many in the last minute
   const freeAt = sent.length >= max ? sent[sent.length - max] + MINUTE : 0;
@@ -304,8 +305,8 @@ function showLimit() {
   else if (resetAt > now) when = `, resets in ${Math.ceil((resetAt - now) / 1000)}s`;
 
   $('limit-text').replaceChildren(
-    canDo + ' ',
-    el('span', '', canDo === 1 ? 'API request ' : 'API requests '), // hidden on phones
+    `(${canDo}) ${left}/${limit.max} `,
+    el('span', '', 'API requests '), // hidden on phones
     'left' + when,
   );
 }
@@ -743,9 +744,41 @@ function placeCards(list) {
   });
 }
 
-window.addEventListener('resize', () => {
-  if (columns.length && columns.length !== columnCount()) layoutFeed();
+// remembers which post is at the top of the screen and where, for when the window changes size
+let topCard = null;
+let scrollTimer;
+let lastWidth = window.innerWidth;
+
+window.addEventListener('scroll', () => {
+  clearTimeout(scrollTimer);
+  scrollTimer = setTimeout(() => {
+    topCard = null;
+    if (window.scrollY < 200) return;
+    const line = document.querySelector('header').offsetHeight;
+    let closest = Infinity;
+    for (const card of cards) {
+      const { top, height } = card.getBoundingClientRect();
+      if (!height || Math.abs(top - line) >= closest) continue;
+      closest = Math.abs(top - line);
+      topCard = { card, top };
+    }
+  }, 150);
 });
+
+window.addEventListener('resize', () => {
+  if (window.innerWidth === lastWidth) return; // phones do this when the address bar hides
+  lastWidth = window.innerWidth;
+  if (columns.length && columns.length !== columnCount()) layoutFeed();
+  if (topCard) keepInPlace(topCard);
+});
+
+// without this it jumps to the top of the page. it takes a few tries
+// because the posts around it only get their real size once they're on screen
+function keepInPlace({ card, top }, tries = 5) {
+  if (!card.isConnected) return;
+  window.scrollBy(0, card.getBoundingClientRect().top - top);
+  if (tries > 1) requestAnimationFrame(() => keepInPlace({ card, top }, tries - 1));
+}
 
 // ---- ratings ----
 

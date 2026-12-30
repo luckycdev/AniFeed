@@ -188,7 +188,7 @@ header h1 img {
   align-items: center;
   justify-content: flex-end;
   gap: 0.8rem;
-  width: 32rem; /* room for the spinner, so nothing moves when it shows up */
+  width: 34rem; /* room for the spinner, so nothing moves when it shows up */
   padding: 0 0.8rem;
   border: 0;
   background: none;
