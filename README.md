@@ -6,7 +6,7 @@ An AniList home feed made for liking and reading a lot of posts quickly.
 
 - Following, Global, or messages people leave on profiles
 - Filter by list progress or text statuses
-- Search a user to see only their posts, with suggestions from people AniFeed has already seen
+- Search a user to see only their posts and follow them, with suggestions from people AniFeed has already seen
 - Load up to 1000 posts at a time, in a list, a collage, or a grid
 - Check for new posts without reloading the ones you already have
 - Big like buttons, and you can read, like, and write replies, with a preview while you type

@@ -202,9 +202,28 @@ header h1 {
 
 #profile {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 1.5rem;
   margin-bottom: 1.5rem;
+}
+
+#follows-you {
+  padding: 0.1rem 0.8rem;
+  background: #1f2d3d;
+  border-radius: 0.4rem;
+  font-size: 1.3rem;
+}
+
+#follow.blue-button {
+  background: #3db4f2;
+  border-color: #3db4f2;
+  color: #0b1622;
+  font-weight: 600;
+}
+
+#follow.blue-button:hover:not(:disabled) {
+  background: #6cc7f6;
 }
 
 #home,

@@ -11,6 +11,7 @@ const unlikeable = new Set(JSON.parse(localStorage.getItem('unlikeable') || '[]'
 let waiting = []; // posts that still need their rating
 let fetching = []; // posts whose rating is loading right now
 let viewedName = ''; // whose posts are showing, empty on the home page
+let follow = null; // if you follow the person you're viewing, and if they follow you
 let homeFeed = null; // the home feed while looking at someone's posts
 // users by lowercase name, newest last. for search suggestions, and so most searches don't need a lookup
 const people = new Map(JSON.parse(localStorage.getItem('people') || '[]').map(user => [user.name.toLowerCase(), user]));
@@ -57,8 +58,12 @@ const DAY = 86400000;
 
 const LIKE_FIELDS = 'isLiked likeCount likes { id name }';
 
+// locked is for private profiles, you have to ask to follow those
+const FOLLOW_FIELDS = 'id isFollowing isFollower isFollowRequested isLocked';
+
 const FEED_QUERY = `
-query ($perPage: Int, $types: [ActivityType], $following: Boolean, $global: Boolean, $userId: Int, $messengerId: Int, $before: Int) {
+query ($perPage: Int, $types: [ActivityType], $following: Boolean, $global: Boolean, $userId: Int, $messengerId: Int, $before: Int, $onProfile: Boolean = false) {
+  person: User(id: $userId) @include(if: $onProfile) { ${FOLLOW_FIELDS} }
   Page(perPage: $perPage) {
     pageInfo { hasNextPage }
     activities(sort: ID_DESC, type_in: $types, isFollowing: $following, hasRepliesOrTypeText: $global, userId: $userId, messengerId: $messengerId, createdAt_lesser: $before) {
@@ -115,6 +120,16 @@ query ($id: Int, $page: Int) {
 const SAVE_REPLY_QUERY = `
 mutation ($id: Int, $text: String) {
   SaveActivityReply(activityId: $id, text: $text) { ${REPLY_FIELDS} }
+}`;
+
+const FOLLOW_QUERY = `
+mutation ($id: Int) {
+  user: ToggleFollow(userId: $id) { ${FOLLOW_FIELDS} }
+}`;
+
+const CANCEL_REQUEST_QUERY = `
+mutation ($id: Int) {
+  user: CancelFollowRequest(userId: $id) { ${FOLLOW_FIELDS} }
 }`;
 
 const TYPES = {
@@ -706,6 +721,7 @@ function feedFilters(userId, person) {
     global: (global && type !== 'allMessages') || undefined, // this one leaves out messages
     userId: person?.id ?? (messages ? userId : undefined),
     messengerId: fromYou ? userId : undefined,
+    onProfile: person ? true : undefined, // also says if you follow each other
   };
 }
 
@@ -746,6 +762,7 @@ async function loadMore() {
         before,
       });
       if (id !== loadId) return;
+      if (data.person) showFollow(data.person);
       hasMore = addPosts(data.Page, userId);
       if (!hasMore) {
         updateLog(logId, { label: `Load posts, ${cards.length - countBefore}/${amount}`, detail: 'No more posts' });
@@ -754,6 +771,7 @@ async function loadMore() {
     }
     $('more').hidden = !hasMore;
     if (!hasMore) $('feed-note').textContent = seen.size ? 'No more posts' : 'No posts found';
+    if (viewedName && !seen.size && follow?.isLocked && !follow.isFollowing) $('feed-note').textContent = 'This profile is private';
     $('more').textContent = 'Show more';
   } catch (err) {
     if (id !== loadId) return;
@@ -791,6 +809,7 @@ async function checkNew() {
         before: newestBefore,
       });
       if (id !== loadId) return;
+      if (data.person) showFollow(data.person);
       const page = data.Page.activities.filter(item => item?.id && item.user);
       items.push(...page.filter(item => !items.some(other => other.id === item.id)));
       caughtUp = !data.Page.pageInfo.hasNextPage || page.some(item => seen.has(item.id));
@@ -902,6 +921,39 @@ function showProfile(person = people.get(viewedName.toLowerCase())) {
   $('profile-user').href = person?.siteUrl || 'https://anilist.co/user/' + encodeURIComponent(viewedName);
   if (person) $('profile-user').append(image(person.avatar.medium, 'avatar'));
   $('profile-user').append(person?.name || viewedName);
+  if (!person || follow?.id !== person.id) showFollow(null); // not known yet
+}
+
+function showFollow(user) {
+  follow = user;
+  const isYou = String(user?.id) === localStorage.getItem('userId');
+  $('follow').hidden = !user || isYou;
+  $('follows-you').hidden = !user?.isFollower || isYou;
+  $('follow-error').textContent = '';
+  if (!user) return;
+  let text = 'Follow';
+  if (user.isFollowing) text = 'Unfollow';
+  else if (user.isFollowRequested) text = 'Cancel request';
+  else if (user.isLocked) text = 'Request to follow';
+  else if (user.isFollower) text = 'Follow back';
+  $('follow').textContent = text;
+  $('follow').classList.toggle('blue-button', !user.isFollowing && !user.isFollowRequested);
+}
+
+async function toggleFollow() {
+  const user = follow;
+  const cancel = !user.isFollowing && user.isFollowRequested;
+  const action = cancel ? 'Cancel request to' : user.isFollowing ? 'Unfollow' : 'Follow';
+  $('follow').disabled = true;
+  $('follow-error').textContent = '';
+  try {
+    const data = await api({ label: `${action} ${$('profile-user').textContent}` }, cancel ? CANCEL_REQUEST_QUERY : FOLLOW_QUERY, { id: user.id });
+    if (!data.user) throw new Error('AniList returned an empty response.');
+    if (follow?.id === user.id) showFollow(data.user); // still on their page
+  } catch (err) {
+    if (follow?.id === user.id) $('follow-error').textContent = `That didn't work. ${err.message}`;
+  }
+  $('follow').disabled = false;
 }
 
 // runs when the address changes
@@ -1695,6 +1747,7 @@ $('logout').onclick = logout;
 $('more').onclick = loadMore;
 $('refresh').onclick = loadFeed;
 $('check-new').onclick = checkNew;
+$('follow').onclick = toggleFollow;
 
 // auxclick is the middle mouse button
 function blockLink(event) {
