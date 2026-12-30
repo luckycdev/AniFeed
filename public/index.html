@@ -26,6 +26,7 @@
       <form id="search" role="search" hidden>
         <input id="search-name" type="search" placeholder="Search user" aria-label="Search user" autocomplete="off" required>
       </form>
+      <span id="loaded" title="Posts loaded on this page. The number in ( ) is without the ones you're hiding" hidden></span>
       <button id="unliked" title="Loaded posts you haven't liked yet, without people who can't get likes. Click to go to the newest one" hidden></button>
       <button id="limit" title="The number in ( ) is how many you can do right now. Likes past that wait and send by themselves. Click to see the log" hidden>
         <span class="spinner" role="img" aria-label="Loading" hidden></span>
@@ -152,7 +153,7 @@
       <button id="log-close">Close</button>
       <span class="spinner" role="img" aria-label="Loading" hidden></span>
     </div>
-    <p>Requests AniFeed made in this browser, kept for the last 3 resets. Other AniList apps can use up your limit too, but they won't show here.</p>
+    <p>Requests AniFeed made in this browser, kept for the last 10 resets. Other AniList apps can use up your limit too, but they won't show here.</p>
     <div id="log-list"></div>
   </dialog>
 

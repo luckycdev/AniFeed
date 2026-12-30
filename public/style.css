@@ -124,7 +124,7 @@ select:disabled {
 header {
   display: flex;
   align-items: center;
-  gap: 1.5rem;
+  gap: 2rem;
   padding: 1rem 2rem;
   background: #152232;
   border-bottom: 2px solid #050b12;
@@ -183,6 +183,7 @@ header h1 img {
   pointer-events: none;
 }
 
+#loaded,
 #unliked,
 #limit {
   flex: none;
@@ -194,35 +195,26 @@ header h1 img {
   font-variant-numeric: tabular-nums; /* every number is the same width */
 }
 
-#unliked {
+#limit {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  line-height: 1.3;
   text-align: right;
 }
 
-#limit {
-  position: relative;
-  margin-left: 1.2rem; /* the spinner goes in this gap */
-  line-height: 1.3;
-  text-align: left;
+/* room for missing digits, so the search box doesn't move */
+#limit::before {
+  content: attr(data-space);
+  margin-right: -0.6rem;
 }
 
-#limit .spinner {
-  position: absolute;
-  top: 0.1rem;
-  left: -2.1rem;
-}
-
-/* invisible text as wide as it gets, so nothing moves when the numbers change */
-#unliked::after,
-#limit-text::after {
-  content: '200 unliked';
-  display: block;
-  height: 0;
-  overflow: hidden;
-  visibility: hidden;
-}
-
-#limit-text::after {
-  content: '(28) 30/30 API requests left, resets in 62s';
+/* a faded ring when nothing is loading, so the gaps stay the same */
+#limit .spinner[hidden] {
+  display: block !important;
+  border-color: currentColor;
+  opacity: 0.25;
+  animation: none;
 }
 
 #unliked:hover,
@@ -1036,37 +1028,24 @@ footer {
 }
 
 /* search goes under everything else in the header */
-@media (max-width: 1100px) {
+@media (max-width: 1350px) {
   header {
     flex-wrap: wrap;
     gap: 1rem;
   }
 
   #limit {
-    display: flex;
-    align-items: center;
     justify-content: flex-end;
-    gap: 0.8rem;
     flex: 1;
     min-height: 5.2rem; /* the text can be a few lines here */
-    margin: 0;
-    text-align: right;
-  }
-
-  #limit .spinner {
-    position: static;
-  }
-
-  #unliked::after,
-  #limit-text::after {
-    display: none;
   }
 
   #search {
     order: 1;
-    flex: 1 0 calc(100% - 10rem); /* leaves room for the unliked count */
+    flex: 1 0 calc(100% - 22rem); /* leaves room for the counts */
   }
 
+  #loaded,
   #unliked {
     order: 2;
   }

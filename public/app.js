@@ -48,6 +48,7 @@ const REQUEST_GAP = 2500;
 const SPARE = 2;
 // a minute and a bit, because being slightly too early gets you blocked for another minute
 const MINUTE = 62000;
+const TEN_MINUTES = 600000;
 
 const LIKE_FIELDS = 'isLiked likeCount likes { id name }';
 
@@ -154,11 +155,11 @@ function isOld(info) {
   return Boolean(info.loadId) && info.loadId !== loadId;
 }
 
-// when the requests in the last 60 seconds were sent.
+// when the requests in the last minute were sent.
 // saved so refreshing the page or using another tab doesn't forget them
-function recentRequests() {
+function recentRequests(time = MINUTE) {
   const now = Date.now();
-  return JSON.parse(localStorage.getItem('sent') || '[]').filter(time => time <= now && now - time < MINUTE);
+  return JSON.parse(localStorage.getItem('sent') || '[]').filter(at => at <= now && now - at < time);
 }
 
 function maxPerMinute() {
@@ -195,7 +196,7 @@ async function runQueue() {
         continue; // something more important could be waiting now
       }
       localStorage.setItem('paceUntil', Math.max(paceUntil, now) + REQUEST_GAP);
-      localStorage.setItem('sent', JSON.stringify([...sent, now]));
+      localStorage.setItem('sent', JSON.stringify([...recentRequests(TEN_MINUTES), now]));
     }
     next.resolve();
     await sleep(0); // so it's sent before the next one is picked
@@ -221,9 +222,10 @@ async function sendAndLog(info, query, variables, keepTrying) {
     return data;
   } catch (err) {
     const reason = tooFast ? 'Sent too many requests too fast' : 'Hit the API limit';
-    const sent = recentRequests();
+    // how much was sent before it, to find out what the hidden limit is
+    const count = seconds => recentRequests(seconds * 1000).length;
     const detail = err.limited
-      ? `${err.answer}. Sent ${sent.filter(at => time - at < 10000).length} in the last 10s, ${sent.length} in the last minute`
+      ? `${err.answer}. Sent ${count(10)} in 10s, ${count(60)} in 1m, ${count(120)} in 2m, ${count(300)} in 5m, ${count(600)} in 10m`
       : undefined;
     addLog({ time, ...info, cost: 1, error: err.limited ? reason : err.message, detail });
     throw err;
@@ -270,7 +272,9 @@ async function sendRequest(query, variables) {
     const seconds = Number(res.headers.get('Retry-After')) || Math.ceil(reset - Date.now() / 1000);
     // it only says when to come back if you used all of them
     startLimit(seconds > 0 ? seconds : 60, !(seconds > 0) && hasSomeLeft());
-    throw limitError(`AniList answered 429, ${seconds > 0 ? `wait ${seconds}s` : "didn't say how long to wait"}`);
+    const message = (await res.json().catch(() => null))?.errors?.[0]?.message;
+    const headers = `${res.headers.get('X-RateLimit-Remaining') ?? '?'}/${res.headers.get('X-RateLimit-Limit') ?? '?'} left`;
+    throw limitError(`AniList answered 429 "${message || 'nothing'}", ${headers}, ${seconds > 0 ? `wait ${seconds}s` : "didn't say how long to wait"}`);
   }
 
   const left = res.headers.get('X-RateLimit-Remaining');
@@ -302,6 +306,11 @@ function saveLimit(left, max, sentAt) {
   localStorage.setItem('limit', JSON.stringify(limit)); // shows once the request is done
 }
 
+// adds invisible digits in front, so nothing moves when it goes from 10 to 9
+function pad(text, length) {
+  return String(text).padStart(length, '\u2007');
+}
+
 // like (5) 10/30. the 10/30 is from anilist, and the (5) is how many more you can do
 // right now, not counting the ones still waiting
 function showLimit() {
@@ -321,11 +330,14 @@ function showLimit() {
   const freeAt = sent.length >= max ? sent[sent.length - max] + MINUTE : 0;
   const wait = Math.ceil((Math.max(nextAt, freeAt) - now) / 1000);
   let when = '';
-  if (wait > 2 && !blocked) when = `, next in ${wait}s`;
-  else if (resetAt > now) when = `, resets in ${Math.ceil((resetAt - now) / 1000)}s`;
+  // the normal wait between requests isn't worth showing
+  if (wait * 1000 > REQUEST_GAP + 1000 && !blocked) when = `, next in ${pad(wait, 2)}s`;
+  else if (resetAt > now) when = `, resets in ${pad(Math.ceil((resetAt - now) / 1000), 2)}s`;
 
+  const numbers = `(${canDo}) ${left}/${limit.max}`;
+  $('limit').dataset.space = pad('', 10 - numbers.length); // goes before the spinner
   $('limit-text').replaceChildren(
-    `(${canDo}) ${left}/${limit.max} `,
+    numbers + ' ',
     el('span', '', 'API requests '), // hidden on phones
     'left' + when,
   );
@@ -343,13 +355,13 @@ function readLog() {
   return JSON.parse(localStorage.getItem('log') || '[]');
 }
 
-// entries are grouped by the reset they belong to, only the newest 3 groups are kept
+// entries are grouped by the reset they belong to, only the newest 10 groups are kept
 function addLog(entry) {
   entry.group = limit?.resetAt > entry.time ? limit.start : entry.time;
   entry.left = limit?.left;
   entry.max = limit?.max;
   const log = [...readLog(), entry];
-  const groups = [...new Set(log.map(item => item.group))].sort((a, b) => b - a).slice(0, 3);
+  const groups = [...new Set(log.map(item => item.group))].sort((a, b) => b - a).slice(0, 10);
   localStorage.setItem('log', JSON.stringify(log.filter(item => groups.includes(item.group))));
   if ($('log').open) showLog();
 }
@@ -477,7 +489,7 @@ function logout() {
   history.replaceState(null, '', location.pathname);
   loadId++;
   setUpcoming(0);
-  showUnliked();
+  showCounts();
   showPage();
 }
 
@@ -746,17 +758,29 @@ function layoutFeed() {
   placeCards(cards);
 }
 
+// by the hide settings, they don't do anything on someone's own page
+function isHidden(card) {
+  if (viewedName) return false;
+  return (settings.hideOwn && card.classList.contains('mine'))
+    || (settings.hideUnlikeable && card.classList.contains('unlikeable'));
+}
+
 // if you can still like this post. ones where the like is still waiting don't count,
 // but they do again if it fails
 function isUnliked(card) {
-  if (card.classList.contains('unlikeable')) return false;
-  if (card.classList.contains('mine') && settings.hideOwn && !viewedName) return false; // hidden
+  if (card.classList.contains('unlikeable') || isHidden(card)) return false;
   return !card.isLiked() && !card.querySelector('.post > .like').disabled;
 }
 
-function showUnliked() {
-  $('unliked').textContent = `${cards.filter(isUnliked).length} unliked`;
-  $('unliked').hidden = !settings.countUnliked || !localStorage.getItem('token');
+// how many posts are loaded and how many of them you haven't liked
+function showCounts() {
+  const loggedIn = Boolean(localStorage.getItem('token'));
+  const shown = cards.filter(card => !isHidden(card)).length;
+  const digits = String(cards.length).length;
+  $('loaded').textContent = `${shown < cards.length ? pad(`(${shown})`, digits + 2) + ' ' : ''}${cards.length} loaded`;
+  $('loaded').hidden = !loggedIn;
+  $('unliked').textContent = `${pad(cards.filter(isUnliked).length, digits)} unliked`;
+  $('unliked').hidden = !settings.countUnliked || !loggedIn;
 }
 
 // goes to the newest unliked post
@@ -773,7 +797,7 @@ function scrollToCard(card, tries = 5) {
 }
 
 function placeCards(list) {
-  showUnliked();
+  showCounts();
   if (!columns.length) {
     list.forEach(card => { card.style.containIntrinsicHeight = ''; });
     $('feed').append(...list);
@@ -1071,7 +1095,7 @@ function setUnlikeable(userId, value) {
   cards.filter(card => card.dataset.user === String(userId)).forEach(card => {
     card.classList.toggle('unlikeable', value);
   });
-  showUnliked();
+  showCounts();
 }
 
 // type is ACTIVITY or ACTIVITY_REPLY
@@ -1091,7 +1115,7 @@ function makeLikeButton(item, type, error) {
     const action = item.isLiked ? 'unlike' : 'like';
     const info = logInfo(item.isLiked ? 'Unlike' : 'Like', item, type === 'ACTIVITY' ? 'post' : 'reply');
     button.disabled = true;
-    showUnliked();
+    showCounts();
     error.textContent = '';
     try {
       // only change the button to what anilist says it is now
@@ -1115,7 +1139,7 @@ function makeLikeButton(item, type, error) {
       if (/cannot currently receive likes/i.test(err.message)) setUnlikeable(item.user.id, true);
     }
     button.disabled = false;
-    showUnliked();
+    showCounts();
   };
 
   // for when the same post was liked somewhere else on the site
@@ -1321,7 +1345,7 @@ setupCheckbox('hideOwn', () => {
   $('highlight').disabled = settings.hideOwn;
   layoutFeed();
 });
-setupCheckbox('countUnliked', showUnliked);
+setupCheckbox('countUnliked', showCounts);
 setupCheckbox('disableLinks', () => {}); // checked when something is clicked
 setupCheckbox('ratings', () => {
   // loaded ratings are only hidden, so turning it back on is free
