@@ -26,6 +26,7 @@
       <form id="search" role="search" hidden>
         <input id="search-name" type="search" placeholder="Search user" aria-label="Search user" autocomplete="off" required>
       </form>
+      <button id="unliked" title="Loaded posts you haven't liked yet, without people who can't get likes. Click to go to the newest one" hidden></button>
       <button id="limit" title="The number in ( ) is how many you can do right now. Likes past that wait and send by themselves. Click to see the log" hidden>
         <span class="spinner" role="img" aria-label="Loading" hidden></span>
         <span id="limit-text"></span>
@@ -100,6 +101,7 @@
           <select id="view">
             <option value="list">List</option>
             <option value="collage">Collage</option>
+            <option value="grid">Grid</option>
           </select>
         </label>
         <div class="checks">
@@ -107,6 +109,7 @@
             <label><input id="highlight" type="checkbox"> Highlight own activity</label>
             <label title="Hides your own posts. Your own page still shows them"><input id="hideOwn" type="checkbox"> Hide own activity</label>
             <label><input id="outline" type="checkbox"> Outline unliked</label>
+            <label title="Shows how many of the loaded posts you haven't liked at the top"><input id="countUnliked" type="checkbox"> Count unliked</label>
             <label title="Turns red after AniList says someone can't get likes, until a like on them works again"><input id="unlikeable" type="checkbox"> Highlight unlikeable</label>
             <label title="Hides posts from people AniList says can't get likes. Their own page still shows them"><input id="hideUnlikeable" type="checkbox"> Hide unlikeable</label>
             <label title="Shows the score when someone completes, rewatches, rereads or drops something. Costs about 1 extra request each time posts load">

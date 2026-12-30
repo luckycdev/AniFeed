@@ -34,15 +34,16 @@ const settings = {
   unlikeable: true,
   hideUnlikeable: false,
   hideOwn: false,
+  countUnliked: true,
   disableLinks: false,
   ...JSON.parse(localStorage.getItem('settings') || '{}'),
 };
 
 // anilist also blocks you for sending too many at once and doesn't say how many that is.
-// 3 right away and then 1 every 1.5 seconds is a guess that should be safe
+// 1.5 seconds between them still got blocked, so it's 3 right away and then 1 every 2.5 seconds
 const BURST = 3;
-const REQUEST_GAP = 1500;
-// it also seems to count the last 60 seconds and not only since the reset,
+const REQUEST_GAP = 2500;
+// it might also count the last 60 seconds and not only since the reset,
 // so stay this many under the limit in any 60 seconds
 const SPARE = 2;
 // a minute and a bit, because being slightly too early gets you blocked for another minute
@@ -205,7 +206,11 @@ async function sendAndLog(info, query, variables, keepTrying) {
     return data;
   } catch (err) {
     const reason = tooFast ? 'Sent too many requests too fast' : 'Hit the API limit';
-    addLog({ time, ...info, cost: 1, error: err.limited ? reason : err.message });
+    const sent = recentRequests();
+    const detail = err.limited
+      ? `${err.answer}. Sent ${sent.filter(at => time - at < 10000).length} in the last 10s, ${sent.length} in the last minute`
+      : undefined;
+    addLog({ time, ...info, cost: 1, error: err.limited ? reason : err.message, detail });
     throw err;
   }
 }
@@ -240,7 +245,7 @@ async function sendRequest(query, variables) {
     // the browser can hide a 429 as a network error, so guess from how many we sent
     if (navigator.onLine && recentRequests().length >= 25) {
       startLimit(60, hasSomeLeft());
-      throw limitError();
+      throw limitError('No answer from AniList, so this is a guess');
     }
     throw new Error("Couldn't reach AniList. Check your internet, or you might be over the API limit.");
   }
@@ -250,7 +255,7 @@ async function sendRequest(query, variables) {
     const seconds = Number(res.headers.get('Retry-After')) || Math.ceil(reset - Date.now() / 1000);
     // it only says when to come back if you used all of them
     startLimit(seconds > 0 ? seconds : 60, !(seconds > 0) && hasSomeLeft());
-    throw limitError();
+    throw limitError(`AniList answered 429, ${seconds > 0 ? `wait ${seconds}s` : "didn't say how long to wait"}`);
   }
 
   const left = res.headers.get('X-RateLimit-Remaining');
@@ -378,8 +383,9 @@ function hasSomeLeft() {
   return limit?.left > 0 && Date.now() < limit.resetAt;
 }
 
-function limitError() {
-  return Object.assign(new Error(limitMessage()), { limited: true });
+// answer is what anilist said, for the log
+function limitError(answer) {
+  return Object.assign(new Error(limitMessage()), { limited: true, answer });
 }
 
 function limitMessage() {
@@ -456,6 +462,7 @@ function logout() {
   history.replaceState(null, '', location.pathname);
   loadId++;
   setUpcoming(0);
+  showUnliked();
   showPage();
 }
 
@@ -714,6 +721,8 @@ function columnCount() {
 function layoutFeed() {
   const collage = settings.view === 'collage';
   document.body.classList.toggle('collage', collage);
+  document.body.classList.toggle('grid', settings.view === 'grid');
+  document.body.classList.toggle('small-posts', settings.view !== 'list');
   columns = [];
   if (collage) {
     for (let i = columnCount(); i > 0; i--) columns.push(el('div', 'column'));
@@ -722,7 +731,34 @@ function layoutFeed() {
   placeCards(cards);
 }
 
+// if you can still like this post. waiting likes count as unliked until anilist says they worked
+function isUnliked(card) {
+  if (card.classList.contains('unlikeable')) return false;
+  if (card.classList.contains('mine') && settings.hideOwn && !viewedName) return false; // hidden
+  return !card.isLiked();
+}
+
+function showUnliked() {
+  $('unliked').textContent = `${cards.filter(isUnliked).length} unliked`;
+  $('unliked').hidden = !settings.countUnliked || !localStorage.getItem('token');
+}
+
+// goes to the newest unliked post, but skips ones where the like is still waiting
+$('unliked').onclick = () => {
+  const unliked = cards.filter(isUnliked);
+  const card = unliked.find(item => !item.querySelector('.post > .like').disabled) || unliked[0];
+  if (card) scrollToCard(card);
+};
+
+// a few tries because posts only get their real size once they're on screen
+function scrollToCard(card, tries = 5) {
+  const fits = card.offsetHeight < window.innerHeight - document.querySelector('header').offsetHeight * 2;
+  card.scrollIntoView({ block: fits ? 'center' : 'start' }); // the top if it's too tall to center
+  if (tries > 1) requestAnimationFrame(() => scrollToCard(card, tries - 1));
+}
+
 function placeCards(list) {
+  showUnliked();
   if (!columns.length) {
     list.forEach(card => { card.style.containIntrinsicHeight = ''; });
     $('feed').append(...list);
@@ -974,6 +1010,7 @@ function makeActivity(activity) {
   body.append(actions);
   const like = makeLikeButton(activity, 'ACTIVITY', error);
   card.syncLike = like.sync;
+  card.isLiked = () => activity.isLiked;
   post.append(body, like);
   card.append(post);
   return card;
@@ -1019,6 +1056,7 @@ function setUnlikeable(userId, value) {
   cards.filter(card => card.dataset.user === String(userId)).forEach(card => {
     card.classList.toggle('unlikeable', value);
   });
+  showUnliked();
 }
 
 // type is ACTIVITY or ACTIVITY_REPLY
@@ -1054,6 +1092,7 @@ function makeLikeButton(item, type, error) {
       }
       if (type === 'ACTIVITY') {
         likeChanges.set(item.id, { isLiked: item.isLiked, likeCount: item.likeCount, likes: item.likes });
+        showUnliked();
       }
       update();
     } catch (err) {
@@ -1235,7 +1274,6 @@ function setupControl(id, key) {
   };
 }
 
-if (settings.view === 'grid') settings.view = 'collage'; // old name
 $('view').value = settings.view;
 $('view').onchange = () => {
   settings.view = $('view').value;
@@ -1267,6 +1305,7 @@ setupCheckbox('hideOwn', () => {
   $('highlight').disabled = settings.hideOwn;
   layoutFeed();
 });
+setupCheckbox('countUnliked', showUnliked);
 setupCheckbox('disableLinks', () => {}); // checked when something is clicked
 setupCheckbox('ratings', () => {
   // loaded ratings are only hidden, so turning it back on is free

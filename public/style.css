@@ -183,6 +183,17 @@ header h1 img {
   pointer-events: none;
 }
 
+#unliked {
+  flex: none;
+  min-width: 8.5rem; /* so nothing moves when the number changes */
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font-size: 1.3rem;
+  text-align: right;
+}
+
 #limit {
   display: flex;
   align-items: center;
@@ -198,6 +209,7 @@ header h1 img {
   text-align: right;
 }
 
+#unliked:hover,
 #limit:hover {
   background: none;
   color: #3db4f2;
@@ -908,8 +920,8 @@ footer {
   border-radius: 0.4rem;
 }
 
-/* collage view */
-.collage main {
+/* collage and grid view */
+.small-posts main {
   max-width: none;
 }
 
@@ -932,38 +944,41 @@ footer {
   content-visibility: visible;
 }
 
-.collage .body {
+.small-posts .body {
   padding: 0.8rem 1rem;
 }
 
 /* time goes under the name so both fit next to the picture */
-.collage .post .top {
+.small-posts .post .top {
   display: grid;
   grid-template-columns: auto 1fr;
   gap: 0 0.8rem;
   line-height: 1.2;
 }
 
-.collage .post .avatar-link {
+.small-posts .post .avatar-link {
   grid-row: span 2;
 }
 
-.collage .post .time {
+.small-posts .post .time {
   margin: 0;
   font-size: 1.2rem;
 }
 
-.collage .post .like {
+.small-posts .post .like {
   width: 6rem;
 }
 
-.collage .post .heart {
+.small-posts .post .heart {
   font-size: 3.4rem;
+}
+
+.small-posts .post .markdown {
+  margin: 0.6rem 0;
 }
 
 .collage .post .markdown {
   max-height: 20rem;
-  margin: 0.6rem 0;
   overflow: hidden;
 }
 
@@ -976,8 +991,36 @@ footer {
   display: block;
 }
 
+/* everything in a row is as tall as the tallest one, so the like buttons line up */
+.grid #feed {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(30rem, 100%), 1fr));
+  gap: 1rem;
+}
+
+.grid .activity {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  contain-intrinsic-size: auto 16rem;
+}
+
+.grid .post {
+  flex: 1 0 auto;
+  min-height: 16rem;
+}
+
+.grid .body {
+  display: flex;
+  flex-direction: column;
+}
+
+.grid .actions {
+  margin-top: auto;
+}
+
 /* search goes under everything else in the header */
-@media (max-width: 1000px) {
+@media (max-width: 1100px) {
   header {
     flex-wrap: wrap;
     gap: 1rem;
@@ -991,7 +1034,11 @@ footer {
 
   #search {
     order: 1;
-    flex-basis: 100%;
+    flex: 1 0 calc(100% - 9.5rem); /* leaves room for the unliked count */
+  }
+
+  #unliked {
+    order: 2;
   }
 
   #search input {
