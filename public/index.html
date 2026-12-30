@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="script-src 'self'; connect-src https://graphql.anilist.co">
+  <meta http-equiv="Content-Security-Policy" content="script-src 'self'; connect-src https://graphql.anilist.co; frame-src https://www.youtube-nocookie.com">
   <title>AniFeed</title>
   <meta name="description" content="Your AniList feed, made for liking and reading a lot of posts quickly. Unofficial.">
 
@@ -111,6 +111,7 @@
           <div class="boxes">
             <label><input id="highlight" type="checkbox"> Highlight own activity</label>
             <label title="Hides your own posts. Your own page still shows them"><input id="hideOwn" type="checkbox"> Hide own activity</label>
+            <label title="Makes posts and replies that @ you purple"><input id="mentions" type="checkbox"> Highlight mentions</label>
             <label><input id="outline" type="checkbox"> Outline unliked</label>
             <label title="Shows how many of the loaded posts you haven't liked at the top"><input id="countUnliked" type="checkbox"> Count unliked</label>
             <label title="Turns red after AniList says someone can't get likes, until a like on them works again"><input id="unlikeable" type="checkbox"> Highlight unlikeable</label>
@@ -155,6 +156,8 @@
       <span class="spinner" role="img" aria-label="Loading" hidden></span>
     </div>
     <p>Requests AniFeed made in this browser, kept for the last 10 resets. Other AniList apps can use up your limit too, but they won't show here.</p>
+    <div id="log-stats"></div>
+    <div id="log-queue"></div>
     <div id="log-list"></div>
   </dialog>
 

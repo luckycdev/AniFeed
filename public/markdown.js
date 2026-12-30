@@ -90,12 +90,35 @@ function renderMarkdown(text) {
 
   addSpoilers(box, spoilers);
   addMentions(box);
+  box.querySelectorAll('a.youtube').forEach(makePlayable);
   box.querySelectorAll('a[href]').forEach(styleMediaLink);
   box.querySelectorAll('a[href]').forEach(a => {
     a.target = '_blank';
     a.rel = 'noopener noreferrer';
   });
   return box;
+}
+
+// shows the picture until you click it, so a feed full of videos doesn't load a player for each one
+function makePlayable(a) {
+  const id = a.href.match(/^https:\/\/www\.youtube\.com\/watch\?v=([\w-]{11})$/)?.[1];
+  if (!id) return;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'youtube';
+  button.title = 'Play video';
+  button.append(...a.childNodes);
+  button.onclick = () => {
+    const player = document.createElement('iframe');
+    player.className = 'youtube';
+    player.src = `https://www.youtube-nocookie.com/embed/${id}?autoplay=1`;
+    player.title = 'YouTube video';
+    player.allow = 'autoplay; encrypted-media; fullscreen; picture-in-picture';
+    player.allowFullscreen = true;
+    player.referrerPolicy = 'strict-origin-when-cross-origin'; // youtube won't play without it
+    button.replaceWith(player);
+  };
+  a.replaceWith(button);
 }
 
 function textNodes(root) {

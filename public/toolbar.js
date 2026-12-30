@@ -59,7 +59,10 @@ function useTool(input, tool) {
   input.focus();
   input.setSelectionRange(start, end);
   // insertText keeps ctrl+z working
-  if (!document.execCommand('insertText', false, text)) input.setRangeText(text, start, end, 'end');
+  if (!document.execCommand('insertText', false, text)) {
+    input.setRangeText(text, start, end, 'end');
+    input.dispatchEvent(new Event('input')); // so the preview updates
+  }
 
   if (tool.line) return;
   const inner = start + tool.before.length;

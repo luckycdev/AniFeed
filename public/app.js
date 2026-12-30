@@ -15,8 +15,10 @@ let homeFeed = null; // the home feed while looking at someone's posts
 const people = new Map(); // users by lowercase name, so most searches don't need a lookup
 const likeChanges = new Map(); // likes changed since loading, by post id
 let limitedUntil = 0;
+let likesPausedUntil = 0; // anilist has its own limit for likes, everything else still works
 let tooFast = false; // blocked for sending too quickly, not for using all of them
 const queue = []; // requests waiting for their turn
+const notSent = new Set(); // every request that wasn't sent yet, for the log
 let nextAt = 0; // when the next request can be sent, if they are waiting
 let loading = 0; // requests that haven't finished yet
 let sending = 0; // requests anilist hasn't answered yet
@@ -34,6 +36,7 @@ const settings = {
   unlikeable: true,
   hideUnlikeable: false,
   hideOwn: false,
+  mentions: true,
   countUnliked: true,
   disableLinks: false,
   ...JSON.parse(localStorage.getItem('settings') || '{}'),
@@ -49,6 +52,7 @@ const SPARE = 2;
 // a minute and a bit, because being slightly too early gets you blocked for another minute
 const MINUTE = 62000;
 const TEN_MINUTES = 600000;
+const DAY = 86400000;
 
 const LIKE_FIELDS = 'isLiked likeCount likes { id name }';
 
@@ -126,11 +130,17 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 // sends a request and puts it in the log. info is what the log says it was for.
 // keepTrying waits for the limit to be over instead of giving an error
 async function api(info, query, variables, keepTrying = false) {
+  const isLike = query === LIKE_QUERY;
+  const waitingItem = { info, isLike };
   setLoading(1);
   try {
     while (true) {
-      while (keepTrying && Date.now() < blockedUntil()) await sleep(500);
-      await waitTurn(info, query === LIKE_QUERY);
+      notSent.add(waitingItem);
+      showQueue();
+      while (keepTrying && (Date.now() < blockedUntil() || likesPaused(isLike))) await sleep(500);
+      await waitTurn(info, isLike);
+      notSent.delete(waitingItem);
+      showQueue();
       sending++;
       try {
         return await sendAndLog(info, query, variables, keepTrying);
@@ -141,6 +151,7 @@ async function api(info, query, variables, keepTrying = false) {
       }
     }
   } finally {
+    notSent.delete(waitingItem);
     setLoading(-1);
   }
 }
@@ -148,6 +159,10 @@ async function api(info, query, variables, keepTrying = false) {
 // blocked, or none left until the reset
 function blockedUntil() {
   return Math.max(limitedUntil, limit?.left === 0 ? limit.resetAt : 0);
+}
+
+function likesPaused(isLike) {
+  return isLike && Date.now() < likesPausedUntil;
 }
 
 // the feed was changed or refreshed, so this isn't needed anymore
@@ -162,10 +177,29 @@ function recentRequests(time = MINUTE) {
   return JSON.parse(localStorage.getItem('sent') || '[]').filter(at => at <= now && now - at < time);
 }
 
-// for the log, to find out what the hidden limit is
+// how many were sent in the last 10 seconds and so on, to find out what the hidden limit is
 function sentCounts() {
-  const count = seconds => recentRequests(seconds * 1000).length;
-  return `Sent ${count(10)} in 10s, ${count(60)} in 1m, ${count(120)} in 2m, ${count(300)} in 5m, ${count(600)} in 10m`;
+  return [[10, '10s'], [60, '1m'], [120, '2m'], [300, '5m'], [600, '10m']]
+    .map(([seconds, name]) => ({ seconds, name, count: recentRequests(seconds * 1000).length }));
+}
+
+// the first time it starts with the likes that are still in the log
+function likeTimes() {
+  const saved = JSON.parse(localStorage.getItem('likeTimes') || 'null')
+    || readLog().filter(item => item.label === 'Like' && !item.error).map(item => item.time);
+  return saved.filter(time => Date.now() - time < DAY);
+}
+
+function saveLikeTime() {
+  const times = likeTimes();
+  if (localStorage.getItem('likeTimes')) times.push(Date.now()); // if not, it's already in there from the log
+  localStorage.setItem('likeTimes', JSON.stringify(times));
+}
+
+function likeCounts() {
+  const times = likeTimes();
+  return [[1, '1m'], [10, '10m'], [30, '30m'], [60, '1h'], [180, '3h'], [1440, '24h']]
+    .map(([minutes, name]) => ({ name, count: times.filter(time => Date.now() - time < minutes * 60000).length }));
 }
 
 function maxPerMinute() {
@@ -185,7 +219,7 @@ async function runQueue() {
   while (queue.length) {
     const next = queue.find(item => !item.isLike) || queue[0];
     const now = Date.now();
-    if (!isOld(next.info) && now >= blockedUntil()) { // those won't be sent anyway
+    if (!isOld(next.info) && now >= blockedUntil() && !likesPaused(next.isLike)) { // those won't be sent anyway
       if (next.isLike && upcoming) { // the feed is still loading
         nextAt = 0;
         await sleep(100);
@@ -214,6 +248,7 @@ async function runQueue() {
 async function sendAndLog(info, query, variables, keepTrying) {
   const time = Date.now();
   if (isOld(info) || !localStorage.getItem('token')) throw new Error('Not needed anymore');
+  if (likesPaused(query === LIKE_QUERY)) throw likeLimitError();
   // none left, so don't send it. going over the limit makes anilist block you for longer
   if (time >= limitedUntil && limit?.left === 0 && time < limit.resetAt) {
     startLimit(Math.ceil((limit.resetAt - time) / 1000));
@@ -227,8 +262,10 @@ async function sendAndLog(info, query, variables, keepTrying) {
     addLog({ time, ...info, cost: 1 });
     return data;
   } catch (err) {
-    const reason = tooFast ? 'Sent too many requests too fast' : 'Hit the API limit';
-    const detail = err.limited ? `${err.answer}. ${sentCounts()}` : undefined;
+    const reason = err.tooManyLikes ? 'Too many likes' : tooFast ? 'Sent too many requests too fast' : 'Hit the API limit';
+    const list = counts => counts.map(({ count, name }) => `${count} in ${name}`).join(', ');
+    let detail;
+    if (err.limited) detail = `${err.answer}. Sent ${list(sentCounts())}. Liked ${list(likeCounts())}`;
     addLog({ time, ...info, cost: 1, error: err.limited ? reason : err.message, detail });
     throw err;
   }
@@ -245,6 +282,7 @@ function setLoading(change) {
 function setUpcoming(count) {
   upcoming = count;
   showLimit();
+  showQueue();
 }
 
 async function sendRequest(query, variables) {
@@ -272,9 +310,13 @@ async function sendRequest(query, variables) {
   if (res.status === 429) {
     const reset = Number(res.headers.get('X-RateLimit-Reset'));
     const seconds = Number(res.headers.get('Retry-After')) || Math.ceil(reset - Date.now() / 1000);
+    const message = (await res.json().catch(() => null))?.errors?.[0]?.message;
+    if (/too many likes/i.test(message)) {
+      pauseLikes();
+      throw likeLimitError(`AniList said "${message}"`);
+    }
     // it only says when to come back if you used all of them
     startLimit(seconds > 0 ? seconds : 60, !(seconds > 0) && hasSomeLeft());
-    const message = (await res.json().catch(() => null))?.errors?.[0]?.message;
     const headers = `${res.headers.get('X-RateLimit-Remaining') ?? '?'}/${res.headers.get('X-RateLimit-Limit') ?? '?'} left`;
     throw limitError(`AniList answered 429 "${message || 'nothing'}", ${headers}, ${seconds > 0 ? `wait ${seconds}s` : "didn't say how long to wait"}`);
   }
@@ -313,10 +355,23 @@ function pad(text, length) {
   return String(text).padStart(length, '\u2007');
 }
 
-// like (5) 10/30. the 10/30 is from anilist, and the (5) is how many more you can do
-// right now, not counting the ones still waiting
+// how many more you can do right now, not counting the ones still waiting
+function available() {
+  if (Date.now() < limitedUntil) return 0;
+  const free = Math.min(requestsLeft(), maxPerMinute() - recentRequests().length + sending);
+  return Math.max(0, free - loading - upcoming);
+}
+
+// what anilist says is left
+function requestsLeft() {
+  if (!limit) return 30;
+  return limit.resetAt > Date.now() ? limit.left : limit.max;
+}
+
+// like (5) 10/30. the 10/30 is from anilist, and the (5) is how many are available
 function showLimit() {
   showRetry();
+  if ($('log').open) showStats();
   if (!limit) return;
   $('limit').hidden = false;
   const now = Date.now();
@@ -324,9 +379,6 @@ function showLimit() {
   const resetAt = blocked ? limitedUntil : limit.resetAt;
   const sent = recentRequests();
   const max = maxPerMinute();
-  const left = limit.resetAt > now ? limit.left : limit.max;
-  const free = blocked ? 0 : Math.min(left, max - sent.length + sending);
-  const canDo = Math.max(0, free - loading - upcoming);
 
   // when the next one can be sent, if there were too many in the last minute
   const freeAt = sent.length >= max ? sent[sent.length - max] + MINUTE : 0;
@@ -336,7 +388,7 @@ function showLimit() {
   if (wait * 1000 > REQUEST_GAP + 1000 && !blocked) when = `, next in ${pad(wait, 2)}s`;
   else if (resetAt > now) when = `, resets in ${pad(Math.ceil((resetAt - now) / 1000), 2)}s`;
 
-  const numbers = `(${canDo}) ${left}/${limit.max}`;
+  const numbers = `(${available()}) ${requestsLeft()}/${limit.max}`;
   $('limit').dataset.space = pad('', 10 - numbers.length); // goes before the spinner
   $('limit-text').replaceChildren(
     numbers + ' ',
@@ -373,10 +425,66 @@ function logInfo(label, item, what) {
   return { label, user: item.user.name, userUrl: item.user.siteUrl, what, url: item.siteUrl };
 }
 
+// a number with a name under it. percent is for the bar at the bottom
+function statBox(number, name, className, percent) {
+  const box = el('div', 'stat ' + className);
+  box.append(el('strong', '', String(number)), el('span', '', name));
+  if (percent !== undefined) {
+    const bar = el('div', 'stat-bar');
+    bar.append(el('div'));
+    bar.firstChild.style.width = Math.min(100, percent) + '%';
+    box.append(bar);
+  }
+  return box;
+}
+
+function showStats() {
+  const perMinute = limit?.max || 30;
+  const times = el('div', 'stat-row');
+  times.append(...sentCounts().map(({ seconds, name, count }) => {
+    const most = Math.round(perMinute * seconds / 60);
+    const box = statBox(count, name, '', count / most * 100);
+    box.title = `${count} sent in the last ${name}. The bar is full at ${most}, which is ${perMinute} per minute`;
+    return box;
+  }));
+  const now = el('div', 'stat-row');
+  now.append(statBox(available(), 'available now', 'big blue'), statBox(notSent.size + upcoming, 'queued', 'big'));
+  const likes = el('div', 'stat-row');
+  likes.append(...likeCounts().map(({ name, count }) => statBox(count, name, '')));
+  $('log-stats').replaceChildren(now, el('h3', '', 'Requests sent in the last'), times, el('h3', '', 'Likes in the last'), likes);
+}
+
+// what is still waiting, in the order it will be sent
+function showQueue() {
+  if (!$('log').open) return;
+  showStats();
+  $('log-queue').replaceChildren();
+  const total = notSent.size + upcoming;
+  if (!total) return;
+  $('log-queue').append(el('h3', '', `Queued, ${total}`));
+  const items = [...notSent];
+  const rows = items.filter(item => !item.isLike).map(item => logRow('Waiting', item.info));
+  if (upcoming) rows.push(logRow('Waiting', { label: 'Rest of the feed' }, upcoming === 1 ? '1 request' : `${upcoming} requests`));
+  rows.push(...items.filter(item => item.isLike).map(item => logRow('Waiting', item.info)));
+  $('log-queue').append(...rows.slice(0, 10));
+  if (rows.length > 10) $('log-queue').append(el('p', 'log-more', `and ${rows.length - 10} more`));
+}
+
+function logRow(time, item, cost = '') {
+  const row = el('div', 'log-row');
+  const what = el('div', '', item.label);
+  if (item.user) what.append(' ', link(item.userUrl, item.user), "'s ", link(item.url, item.what));
+  if (item.detail) what.append(el('div', 'log-detail', item.detail));
+  if (item.error) what.append(el('div', 'error', item.error));
+  row.append(el('span', 'log-time', time), what, el('span', 'log-cost', cost));
+  return row;
+}
+
 function showLog() {
+  showQueue();
   const log = readLog().reverse().sort((a, b) => b.time - a.time);
   const clock = time => new Date(time).toLocaleTimeString();
-  $('log-list').replaceChildren(el('p', '', sentCounts()));
+  $('log-list').replaceChildren();
   if (!log.length) $('log-list').append(el('p', '', 'No requests yet'));
 
   for (const group of [...new Set(log.map(item => item.group))].sort((a, b) => b - a)) {
@@ -386,22 +494,16 @@ function showLog() {
     $('log-list').append(el('h3', '', `${current ? 'Now' : 'Started ' + clock(group)}, ${used} used`));
 
     for (const item of items) {
-      const row = el('div', 'log-row');
-      const what = el('div', '', item.label);
-      if (item.user) what.append(' ', link(item.userUrl, item.user), "'s ", link(item.url, item.what));
-      if (item.detail) what.append(el('div', 'log-detail', item.detail));
-      if (item.error) what.append(el('div', 'error', item.error));
       let cost = item.cost === 1 ? '1 request' : item.cost + ' requests';
       if (item.left !== undefined) cost += `, ${item.left}/${item.max || 30} left`;
-      row.append(el('span', 'log-time', clock(item.time)), what, el('span', 'log-cost', cost));
-      $('log-list').append(row);
+      $('log-list').append(logRow(clock(item.time), item, cost));
     }
   }
 }
 
 $('limit').onclick = () => {
-  showLog();
   $('log').showModal();
+  showLog();
 };
 $('log-close').onclick = () => $('log').close();
 $('log').onclick = event => {
@@ -415,6 +517,27 @@ function hasSomeLeft() {
 // answer is what anilist said, for the log
 function limitError(answer) {
   return Object.assign(new Error(limitMessage()), { limited: true, answer });
+}
+
+function likeLimitError(answer) {
+  return Object.assign(new Error(likeLimitMessage()), { limited: true, tooManyLikes: true, answer });
+}
+
+function likeLimitMessage() {
+  const seconds = Math.max(1, Math.ceil((likesPausedUntil - Date.now()) / 1000));
+  return `AniList says you liked too many posts recently. Your waiting likes will be sent in ${seconds}s, everything else still works.`;
+}
+
+// it's always a minute
+function pauseLikes() {
+  likesPausedUntil = Date.now() + MINUTE;
+  showBanner(likeLimitMessage());
+  const timer = setInterval(() => {
+    if (Date.now() < limitedUntil) return; // that one is more important
+    if (Date.now() < likesPausedUntil) return showBanner(likeLimitMessage());
+    clearInterval(timer);
+    $('banner').hidden = true;
+  }, 1000);
 }
 
 function limitMessage() {
@@ -481,6 +604,7 @@ function login(event) {
 function logout() {
   localStorage.removeItem('token');
   localStorage.removeItem('log');
+  localStorage.removeItem('likeTimes');
   localStorage.removeItem('userId');
   localStorage.removeItem('user');
   localStorage.removeItem('unlikeable');
@@ -518,7 +642,7 @@ function showPage() {
 function loadFeed() {
   // your messages are the same for both feeds
   $('scope').disabled = settings.type === 'messages';
-  if (cards.length && Date.now() >= limitedUntil) $('banner').hidden = true;
+  if (cards.length && Date.now() >= limitedUntil && Date.now() >= likesPausedUntil) $('banner').hidden = true;
   loadId++;
   $('check-new').textContent = 'Check new';
   seen = new Set();
@@ -1082,6 +1206,7 @@ function makeActivity(activity) {
   const card = el('article', 'activity');
   const post = el('div', 'post');
   if (String(activity.user.id) === localStorage.getItem('userId')) card.classList.add('mine');
+  else if (mentionsYou(activity.text)) card.classList.add('mentioned');
   card.dataset.user = activity.user.id;
   card.classList.toggle('unlikeable', unlikeable.has(activity.user.id));
   const isText = activity.type !== 'ANIME_LIST' && activity.type !== 'MANGA_LIST';
@@ -1142,6 +1267,12 @@ function makeActivity(activity) {
   post.append(body, like);
   card.append(post);
   return card;
+}
+
+function mentionsYou(text) {
+  const name = JSON.parse(localStorage.getItem('user') || 'null')?.name;
+  if (!name || !text) return false;
+  return new RegExp(`(?<![\\w@/])@${name}(?![a-z0-9])`, 'i').test(text);
 }
 
 function makeText(markdown) {
@@ -1216,6 +1347,7 @@ function makeLikeButton(item, type, error) {
       const userId = Number(localStorage.getItem('userId'));
       item.likes = (item.likes || []).filter(user => user.id !== userId);
       if (item.isLiked) {
+        saveLikeTime();
         item.likes.push({ id: userId, name: 'You' });
         setUnlikeable(item.user.id, false);
       }
@@ -1320,6 +1452,9 @@ function makeReplies(activity, updateCount) {
 
 function makeReply(reply) {
   const row = el('div', 'reply');
+  const isMine = String(reply.user.id) === localStorage.getItem('userId');
+  row.classList.toggle('my-reply', isMine);
+  row.classList.toggle('mentioned', !isMine && mentionsYou(reply.text));
   const top = el('div', 'top');
   const error = el('span', 'error');
   const time = el('span', 'time', timeAgo(reply.createdAt));
@@ -1340,6 +1475,19 @@ function makeReplyForm(activity, onSent) {
   input.required = true;
   input.rows = 2;
 
+  // shows what the reply will look like, waits a bit so it's not redone for every letter
+  const preview = el('div', 'preview');
+  const showPreview = () => {
+    preview.hidden = !input.value.trim();
+    if (!preview.hidden) preview.replaceChildren(el('strong', '', 'Preview'), makePreview(input.value.trim()));
+  };
+  let previewTimer;
+  preview.hidden = true;
+  input.oninput = () => {
+    clearTimeout(previewTimer);
+    previewTimer = setTimeout(showPreview, 200);
+  };
+
   form.onsubmit = async event => {
     event.preventDefault();
     if (!input.value.trim()) return;
@@ -1353,6 +1501,7 @@ function makeReplyForm(activity, onSent) {
       if (!data.SaveActivityReply) throw new Error('AniList returned an empty response.');
       onSent(data.SaveActivityReply);
       input.value = '';
+      showPreview();
     } catch (err) {
       // what you typed stays in the box
       error.textContent = "Couldn't send your reply. " + err.message;
@@ -1361,8 +1510,17 @@ function makeReplyForm(activity, onSent) {
     input.disabled = false;
   };
 
-  form.append(makeToolbar(input), input, send, error);
+  form.append(makeToolbar(input), input, preview, send, error);
   return form;
+}
+
+function makePreview(text) {
+  const box = el('div', 'preview-box');
+  const top = el('div', 'top');
+  const user = JSON.parse(localStorage.getItem('user') || 'null');
+  if (user) top.append(userPicture(user), link(user.siteUrl, user.name));
+  box.append(top, makeText(text));
+  return box;
 }
 
 function timeAgo(seconds) {
@@ -1422,6 +1580,7 @@ function setupCheckbox(id, onChange) {
 }
 
 setupCheckbox('highlight', () => document.body.classList.toggle('highlight-own', settings.highlight));
+setupCheckbox('mentions', () => document.body.classList.toggle('highlight-mentions', settings.mentions));
 setupCheckbox('outline', () => document.body.classList.toggle('outline-unliked', settings.outline));
 setupCheckbox('unlikeable', () => document.body.classList.toggle('highlight-unlikeable', settings.unlikeable));
 setupCheckbox('hideUnlikeable', () => {

@@ -9,8 +9,8 @@ An AniList home feed made for liking and reading a lot of posts quickly.
 - Search a user to see only their posts
 - Load up to 1000 posts at a time, in a list, a collage, or a grid
 - Check for new posts without reloading the ones you already have
-- Big like buttons, and you can read, like, and write replies
-- AniList markdown, with cards for anime and manga links
+- Big like buttons, and you can read, like, and write replies, with a preview while you type
+- AniList markdown, with cards for anime and manga links, and YouTube videos you can play
 - Shows how many API requests you have left and when they reset, click it for a log of every request
 - Optional ratings when someone finishes or drops something
 
