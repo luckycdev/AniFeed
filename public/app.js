@@ -807,7 +807,7 @@ async function checkNew() {
   const id = loadId;
   const MOST = 4; // requests
   const items = [];
-  let newestBefore;
+  let next = {};
   let caughtUp = false;
   let result;
 
@@ -820,14 +820,15 @@ async function checkNew() {
       const data = await api({ label: 'Check for new posts', loadId: id }, FEED_QUERY, {
         ...feedFilters(userId, person),
         perPage: 50,
-        before: newestBefore,
+        before: next.before,
+        skip: next.skip,
       });
       if (id !== loadId) return;
       if (data.person) updateProfile(data.person);
       const page = data.Page.activities.filter(item => item?.id && item.user);
       items.push(...page.filter(item => !items.some(other => other.id === item.id)));
       caughtUp = !data.Page.pageInfo.hasNextPage || page.some(item => seen.has(item.id));
-      if (page.length) newestBefore = Math.min(...page.map(item => item.createdAt)) + 1;
+      if (page.length) next = nextPage(page, items);
     }
 
     items.filter(item => seen.has(item.id)).forEach(updateCard);
@@ -872,7 +873,7 @@ function removeReplaced({ list }) {
 
 // likes that changed on a post that's already in the feed
 function updateCard({ id, isLiked, likeCount, likes }) {
-  const card = cards.find(item => item.activityId === id);
+  const card = cards.find(item => item.activity.id === id);
   if (!card || card.querySelector('.post > .like').disabled) return;
   likeChanges.set(id, { isLiked, likeCount, likes });
   card.syncLike();
@@ -887,6 +888,15 @@ function makeCards(items, userId) {
   return items.filter(item => !seen.has(item.id) && seen.add(item.id)).map(makeActivity);
 }
 
+// where to start the next page. it's a time instead of a page number, so new or deleted posts can't
+// shift anything. it goes back over the last minute in case posts aren't perfectly in order,
+// and skips the ones from it that are already loaded so they don't take up a spot
+function nextPage(page, loaded) {
+  const last = [...page].sort((a, b) => a.id - b.id).slice(0, 5); // a few, in case one has a weird time
+  const before = Math.max(...last.map(item => item.createdAt)) + 60;
+  return { before, skip: loaded.filter(item => item.createdAt < before).map(item => item.id) };
+}
+
 // returns if there are more posts after these
 function addPosts({ activities, pageInfo }, userId) {
   const items = activities.filter(item => item?.id && item.user);
@@ -895,13 +905,13 @@ function addPosts({ activities, pageInfo }, userId) {
   cards.push(...newCards);
   placeCards(newCards);
 
-  // next time ask for posts older than the last one instead of a page number,
-  // so new or deleted posts can't shift anything. the + 1 is for posts made in the same second,
-  // and the ones from that second that are already here get skipped so they don't take up a spot
-  const oldest = Math.min(...items.map(item => item.createdAt));
-  const sameSecond = items.filter(item => item.createdAt === oldest).map(item => item.id);
-  skip = before === oldest + 1 ? [...skip, ...sameSecond] : sameSecond;
-  before = newCards.length ? oldest + 1 : oldest;
+  if (!items.some(item => skip.includes(item.id))) {
+    ({ before, skip } = nextPage(items, [...cards.map(card => card.activity), ...items]));
+  } else {
+    // anilist sent ones it was told to skip, so only go back to the same second
+    const oldest = cards.at(-1).activity.createdAt;
+    before = newCards.length || before > oldest + 1 ? oldest + 1 : oldest;
+  }
   return pageInfo.hasNextPage;
 }
 
@@ -1419,7 +1429,7 @@ function makeActivity(activity) {
   actions.append(open, makeRepliesButton(activity, card), error);
   body.append(actions);
   const like = makeLikeButton(activity, 'ACTIVITY', error);
-  card.activityId = activity.id;
+  card.activity = activity;
   if (activity.media && activity.progress) {
     card.list = { userId: activity.user.id, mediaId: activity.media.id, status: activity.status, progress: activity.progress };
   }
@@ -1842,11 +1852,13 @@ function searchedName() {
   return $('search-name').value.trim().replace(/^@/, '');
 }
 
-// suggests people who are already known, so it's free. what you typed is always first
+// suggests people who are already known, so it's free. what you typed is always first,
+// then names that start with it, then the ones that only have it somewhere. both alphabetical
 function showSuggestions() {
   const typed = searchedName();
   const search = typed.toLowerCase();
-  const names = [...people.keys()].filter(name => name.includes(search) && name !== search).sort();
+  const matches = [...people.keys()].filter(name => name.includes(search) && name !== search).sort();
+  const names = [...matches.filter(name => name.startsWith(search)), ...matches.filter(name => !name.startsWith(search))];
   $('suggestions').hidden = !typed;
   $('suggestions').scrollTop = 0;
   if (!typed) return;
