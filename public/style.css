@@ -508,6 +508,22 @@ main {
   outline-color: #a33;
 }
 
+/* messages to you */
+.activity.to-you .post {
+  background: #83400f;
+  color: #f9e7d9;
+}
+
+.activity.to-you .post a,
+.activity.to-you .show-replies:not(.has-replies) {
+  color: #ffbd85;
+}
+
+.activity.to-you .post .media-card {
+  background: #152232;
+  color: #3db4f2;
+}
+
 /* posts and replies that mention you */
 .highlight-mentions .mentioned .post,
 .highlight-mentions .reply.mentioned {
@@ -595,6 +611,7 @@ main {
 
 /* manga titles are green, anime stays blue */
 .activity a.manga,
+.activity.to-you .post a.manga,
 .highlight-own .mine .post a.manga,
 .highlight-own .my-reply a.manga,
 .highlight-mentions .mentioned .post a.manga,

@@ -57,10 +57,10 @@ const DAY = 86400000;
 const LIKE_FIELDS = 'isLiked likeCount likes { id name }';
 
 const FEED_QUERY = `
-query ($perPage: Int, $types: [ActivityType], $following: Boolean, $global: Boolean, $userId: Int, $before: Int) {
+query ($perPage: Int, $types: [ActivityType], $following: Boolean, $global: Boolean, $userId: Int, $messengerId: Int, $before: Int) {
   Page(perPage: $perPage) {
     pageInfo { hasNextPage }
-    activities(sort: ID_DESC, type_in: $types, isFollowing: $following, hasRepliesOrTypeText: $global, userId: $userId, createdAt_lesser: $before) {
+    activities(sort: ID_DESC, type_in: $types, isFollowing: $following, hasRepliesOrTypeText: $global, userId: $userId, messengerId: $messengerId, createdAt_lesser: $before) {
       ... on TextActivity {
         id type createdAt siteUrl replyCount isLocked text ${LIKE_FIELDS}
         user { id name siteUrl avatar { medium } }
@@ -120,7 +120,9 @@ const TYPES = {
   both: ['TEXT', 'ANIME_LIST', 'MANGA_LIST'],
   list: ['ANIME_LIST', 'MANGA_LIST'],
   text: ['TEXT'],
-  messages: ['MESSAGE'],
+  messages: ['MESSAGE'], // only to you, or to the person you're viewing
+  fromYou: ['MESSAGE'], // to anyone, or only to the person you're viewing
+  allMessages: ['MESSAGE'],
 };
 
 // ---- api ----
@@ -641,7 +643,7 @@ function showPage() {
 // start over from the newest post
 function loadFeed() {
   // your messages are the same for both feeds
-  $('scope').disabled = settings.type === 'messages';
+  $('scope').disabled = ['messages', 'fromYou'].includes(feedType());
   if (cards.length && Date.now() >= limitedUntil && Date.now() >= likesPausedUntil) $('banner').hidden = true;
   loadId++;
   $('check-new').textContent = 'Check new';
@@ -680,19 +682,27 @@ async function getUserId() {
   return Number(localStorage.getItem('userId'));
 }
 
+// on someone's page all messages are to them, so it's the same thing
+function feedType() {
+  return viewedName && settings.type === 'allMessages' ? 'messages' : settings.type;
+}
+
 // what to ask anilist for with the current filters
 function feedFilters(userId, person) {
-  const messages = settings.type === 'messages';
-  const following = !viewedName && !messages && settings.scope === 'following';
-  const global = !viewedName && !messages && settings.scope === 'global';
-  let types = TYPES[settings.type];
-  // the following feed on anilist has messages in it too
-  if (following && settings.type === 'both') types = [...types, 'MESSAGE'];
+  const type = feedType();
+  const messages = type === 'messages';
+  const fromYou = type === 'fromYou';
+  const following = !viewedName && !messages && !fromYou && settings.scope === 'following';
+  const global = !viewedName && !messages && !fromYou && settings.scope === 'global';
+  let types = TYPES[type];
+  // the following feed and people's pages on anilist have messages in them too
+  if (type === 'both' && !global) types = [...types, 'MESSAGE'];
   return {
     types,
     following: following || undefined,
-    global: global || undefined,
+    global: (global && type !== 'allMessages') || undefined, // this one leaves out messages
     userId: person?.id ?? (messages ? userId : undefined),
+    messengerId: fromYou ? userId : undefined,
   };
 }
 
@@ -872,6 +882,8 @@ function showProfile(person = people.get(viewedName.toLowerCase())) {
   document.body.classList.toggle('on-profile', Boolean(viewedName));
   $('scope-label').hidden = Boolean(viewedName);
   $('type').querySelector('[value=messages]').textContent = viewedName ? 'Messages to them' : 'Messages to you';
+  $('type').querySelector('[value=allMessages]').hidden = Boolean(viewedName);
+  $('type').value = feedType();
   $('profile-user').replaceChildren();
   $('profile-user').href = person?.siteUrl || 'https://anilist.co/user/' + encodeURIComponent(viewedName);
   if (person) $('profile-user').append(image(person.avatar.medium, 'avatar'));
@@ -915,7 +927,7 @@ function restoreHome() {
   $('check-new').textContent = 'Check new';
   ({ cards, seen, before, waiting } = homeFeed);
   fetching = [];
-  $('scope').disabled = settings.type === 'messages';
+  $('scope').disabled = ['messages', 'fromYou'].includes(feedType());
   $('ratings-banner').hidden = true;
   $('feed-note').textContent = homeFeed.hasMore ? '' : 'No more posts';
   $('more').hidden = !homeFeed.hasMore;
@@ -1205,8 +1217,11 @@ function userPicture(user) {
 function makeActivity(activity) {
   const card = el('article', 'activity');
   const post = el('div', 'post');
-  if (String(activity.user.id) === localStorage.getItem('userId')) card.classList.add('mine');
+  const isMine = String(activity.user.id) === localStorage.getItem('userId');
+  if (isMine) card.classList.toggle('mine', feedType() !== 'fromYou'); // or they'd all be yellow
   else if (mentionsYou(activity.text)) card.classList.add('mentioned');
+  // not when you're only looking at messages to you, same reason
+  else if (feedType() !== 'messages' && String(activity.recipient?.id) === localStorage.getItem('userId')) card.classList.add('to-you');
   card.dataset.user = activity.user.id;
   card.classList.toggle('unlikeable', unlikeable.has(activity.user.id));
   const isText = activity.type !== 'ANIME_LIST' && activity.type !== 'MANGA_LIST';
@@ -1512,7 +1527,7 @@ function makeReply(reply) {
   row.classList.toggle('mentioned', !isMine && mentionsYou(reply.text));
   const top = el('div', 'top');
   const error = el('span', 'error');
-  const time = el('span', 'time', timeAgo(reply.createdAt));
+  const time = link(reply.siteUrl, timeAgo(reply.createdAt), 'time');
   time.title = new Date(reply.createdAt * 1000).toLocaleString();
   top.append(userPicture(reply.user), link(reply.user.siteUrl, reply.user.name, 'name'),
     time, makeLikeButton(reply, 'ACTIVITY_REPLY', error));

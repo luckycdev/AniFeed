@@ -4,7 +4,7 @@
 
 An AniList home feed made for liking and reading a lot of posts quickly.
 
-- Following, Global, or messages left on your profile
+- Following, Global, or messages people leave on profiles
 - Filter by list progress or text statuses
 - Search a user to see only their posts
 - Load up to 1000 posts at a time, in a list, a collage, or a grid
