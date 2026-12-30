@@ -4,9 +4,10 @@
 
 // urls can have one level of brackets in them, like image-(1).png
 const URL_PART = '(https?:(?:[^()\\s]|\\([^()\\s]*\\))+)';
-const IMG = new RegExp(`img(\\d+%?)?\\(\\s*${URL_PART}\\s*\\)`, 'gi');
-const WEBM = new RegExp(`webm\\(\\s*${URL_PART}\\s*\\)`, 'gi');
-const YOUTUBE = /youtube\(\s*([^()\s]+)\s*\)/gi;
+// anilist allows a space before the brackets, like img (url)
+const IMG = new RegExp(`img\\s?(\\d+%?)?\\s?\\(\\s*${URL_PART}\\s*\\)`, 'gi');
+const WEBM = new RegExp(`webm\\s?\\(\\s*${URL_PART}\\s*\\)`, 'gi');
+const YOUTUBE = /youtube\s?\(\s*([^()\s]+)\s*\)/gi;
 const SPOILER = /~!([\s\S]*?)!~/g;
 
 marked.use({
