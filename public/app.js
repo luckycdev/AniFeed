@@ -17,8 +17,10 @@ const likeChanges = new Map(); // likes changed since loading, by post id
 let limitedUntil = 0;
 let tooFast = false; // blocked for sending too quickly, not for using all of them
 let queue = Promise.resolve(); // requests waiting for their turn
-let requestTimes = [];
+let nextAt = 0; // when the next request can be sent, if they are waiting
 let loading = 0; // requests that haven't finished yet
+let sending = 0; // requests anilist hasn't answered yet
+let upcoming = 0; // requests the feed still needs after the current one
 let limit = JSON.parse(localStorage.getItem('limit') || 'null');
 
 const settings = {
@@ -31,6 +33,7 @@ const settings = {
   outline: true,
   unlikeable: true,
   hideUnlikeable: false,
+  hideOwn: false,
   disableLinks: false,
   ...JSON.parse(localStorage.getItem('settings') || '{}'),
 };
@@ -39,6 +42,11 @@ const settings = {
 // 3 right away and then 1 every 1.5 seconds is a guess that should be safe
 const BURST = 3;
 const REQUEST_GAP = 1500;
+// it also seems to count the last 60 seconds and not only since the reset,
+// so stay this many under the limit in any 60 seconds
+const SPARE = 2;
+// a minute and a bit, because being slightly too early gets you blocked for another minute
+const MINUTE = 62000;
 
 const LIKE_FIELDS = 'isLiked likeCount likes { id name }';
 
@@ -111,49 +119,93 @@ const TYPES = {
 
 // ---- api ----
 
-// sends a request and puts it in the log. info is what the log says it was for
-async function api(info, query, variables) {
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// sends a request and puts it in the log. info is what the log says it was for.
+// keepTrying waits for the limit to be over instead of giving an error
+async function api(info, query, variables, keepTrying = false) {
   setLoading(1);
   try {
-    await waitTurn();
-    return await sendAndLog(info, query, variables);
+    while (true) {
+      while (keepTrying && Date.now() < blockedUntil()) await sleep(500);
+      await waitTurn(info);
+      sending++;
+      try {
+        return await sendAndLog(info, query, variables, keepTrying);
+      } catch (err) {
+        if (!keepTrying || !err.limited) throw err;
+      } finally {
+        sending--;
+      }
+    }
   } finally {
     setLoading(-1);
   }
 }
 
+// blocked, or none left until the reset
+function blockedUntil() {
+  return Math.max(limitedUntil, limit?.left === 0 ? limit.resetAt : 0);
+}
+
+// the feed was changed or refreshed, so this isn't needed anymore
+function isOld(info) {
+  return Boolean(info.loadId) && info.loadId !== loadId;
+}
+
+// when the requests in the last 60 seconds were sent.
+// saved so refreshing the page or using another tab doesn't forget them
+function recentRequests() {
+  const now = Date.now();
+  return JSON.parse(localStorage.getItem('sent') || '[]').filter(time => time <= now && now - time < MINUTE);
+}
+
+function maxPerMinute() {
+  return (limit?.max || 30) - SPARE;
+}
+
 // every request goes through here one at a time, and waits if there were a lot just now
-function waitTurn() {
+function waitTurn(info) {
   queue = queue.then(async () => {
-    if (Date.now() < limitedUntil) return; // won't be sent anyway
-    // saved so refreshing the page or using another tab doesn't skip the wait.
-    // each request moves this 1 gap further, and it can only be a few gaps ahead
-    const maxAhead = (BURST - 1) * REQUEST_GAP;
-    const wait = Number(localStorage.getItem('paceUntil')) - Date.now() - maxAhead;
-    if (wait > 0) await new Promise(resolve => setTimeout(resolve, Math.min(wait, REQUEST_GAP)));
-    const from = Math.max(Number(localStorage.getItem('paceUntil')), Date.now());
-    localStorage.setItem('paceUntil', from + REQUEST_GAP);
+    while (true) {
+      const now = Date.now();
+      if (isOld(info) || now < blockedUntil()) break; // won't be sent anyway
+      const sent = recentRequests();
+      // each request moves this 1 gap further, and it can only be a few gaps ahead
+      let paceUntil = Number(localStorage.getItem('paceUntil'));
+      if (paceUntil > now + BURST * REQUEST_GAP) paceUntil = 0; // the clock was changed
+      const oldest = sent[sent.length - maxPerMinute()];
+      nextAt = Math.max(paceUntil - (BURST - 1) * REQUEST_GAP, oldest ? oldest + MINUTE : 0);
+      if (nextAt <= now) {
+        localStorage.setItem('paceUntil', Math.max(paceUntil, now) + REQUEST_GAP);
+        localStorage.setItem('sent', JSON.stringify([...sent, now]));
+        break;
+      }
+      await sleep(Math.min(nextAt - now, 1000));
+    }
+    nextAt = 0;
   });
   return queue;
 }
 
-async function sendAndLog(info, query, variables) {
+async function sendAndLog(info, query, variables, keepTrying) {
   const time = Date.now();
+  if (isOld(info) || !localStorage.getItem('token')) throw new Error('Not needed anymore');
   // none left, so don't send it. going over the limit makes anilist block you for longer
   if (time >= limitedUntil && limit?.left === 0 && time < limit.resetAt) {
     startLimit(Math.ceil((limit.resetAt - time) / 1000));
   }
   if (time < limitedUntil) {
-    addLog({ time, ...info, cost: 0, error: tooFast ? 'Not sent, AniList is blocking requests' : 'Not sent, over the API limit' });
-    throw new Error(limitMessage());
+    if (!keepTrying) addLog({ time, ...info, cost: 0, error: tooFast ? 'Not sent, AniList is blocking requests' : 'Not sent, over the API limit' });
+    throw limitError();
   }
   try {
     const data = await sendRequest(query, variables);
     addLog({ time, ...info, cost: 1 });
     return data;
   } catch (err) {
-    const limitError = tooFast ? 'Sent too many requests too fast' : 'Hit the API limit';
-    addLog({ time, ...info, cost: 1, error: Date.now() < limitedUntil ? limitError : err.message });
+    const reason = tooFast ? 'Sent too many requests too fast' : 'Hit the API limit';
+    addLog({ time, ...info, cost: 1, error: err.limited ? reason : err.message });
     throw err;
   }
 }
@@ -166,11 +218,13 @@ function setLoading(change) {
   showLimit();
 }
 
+function setUpcoming(count) {
+  upcoming = count;
+  showLimit();
+}
+
 async function sendRequest(query, variables) {
   const now = Date.now();
-  requestTimes = requestTimes.filter(time => now - time < 60000);
-  requestTimes.push(now);
-
   let res;
   try {
     res = await fetch(API, {
@@ -184,9 +238,9 @@ async function sendRequest(query, variables) {
     });
   } catch {
     // the browser can hide a 429 as a network error, so guess from how many we sent
-    if (navigator.onLine && requestTimes.length >= 25) {
+    if (navigator.onLine && recentRequests().length >= 25) {
       startLimit(60, hasSomeLeft());
-      throw new Error(limitMessage());
+      throw limitError();
     }
     throw new Error("Couldn't reach AniList. Check your internet, or you might be over the API limit.");
   }
@@ -196,7 +250,7 @@ async function sendRequest(query, variables) {
     const seconds = Number(res.headers.get('Retry-After')) || Math.ceil(reset - Date.now() / 1000);
     // it only says when to come back if you used all of them
     startLimit(seconds > 0 ? seconds : 60, !(seconds > 0) && hasSomeLeft());
-    throw new Error(limitMessage());
+    throw limitError();
   }
 
   const left = res.headers.get('X-RateLimit-Remaining');
@@ -216,30 +270,43 @@ async function sendRequest(query, variables) {
   return body.data;
 }
 
-// anilist doesn't say when the limit resets, but it's 60s after the first request.
-// if some were used before this page knew about it then this is a guess, and at most 60s
+// anilist doesn't say when the limit resets, but it's a minute after the first request.
+// if some were used before this page knew about it then this is a guess
 function saveLimit(left, max, sentAt) {
   let { start = 0, resetAt = 0 } = limit || {};
   if (sentAt >= resetAt || left === max - 1) {
     start = sentAt;
-    resetAt = sentAt + 60000;
+    resetAt = sentAt + MINUTE;
   }
   limit = { left, max, start, resetAt };
   localStorage.setItem('limit', JSON.stringify(limit)); // shows once the request is done
 }
 
+// shows how many more you can do right now, not counting the ones still waiting.
+// anilist's own number is in the log
 function showLimit() {
   showRetry();
   if (!limit) return;
   $('limit').hidden = false;
-  const seconds = Math.ceil((limit.resetAt - Date.now()) / 1000);
-  const left = seconds > 0 ? limit.left : limit.max;
-  // the number in front is how many more you can do, not counting the ones still waiting
-  const canDo = loading ? `(${Math.max(0, left - loading)}) ` : '';
+  const now = Date.now();
+  const blocked = now < limitedUntil;
+  const resetAt = blocked ? limitedUntil : limit.resetAt;
+  const sent = recentRequests();
+  const max = maxPerMinute();
+  const left = blocked ? 0 : Math.min(resetAt > now ? limit.left : limit.max, max - sent.length + sending);
+  const canDo = Math.max(0, left - loading - upcoming);
+
+  // when the next one can be sent, if there were too many in the last minute
+  const freeAt = sent.length >= max ? sent[sent.length - max] + MINUTE : 0;
+  const wait = Math.ceil((Math.max(nextAt, freeAt) - now) / 1000);
+  let when = '';
+  if (wait > 2 && !blocked) when = `, next in ${wait}s`;
+  else if (resetAt > now) when = `, resets in ${Math.ceil((resetAt - now) / 1000)}s`;
+
   $('limit-text').replaceChildren(
-    `${canDo}${left}/${limit.max} `,
-    el('span', '', 'API requests '), // hidden on phones
-    seconds > 0 ? `left, resets in ${seconds}s` : 'left',
+    canDo + ' ',
+    el('span', '', canDo === 1 ? 'API request ' : 'API requests '), // hidden on phones
+    'left' + when,
   );
 }
 
@@ -259,6 +326,7 @@ function readLog() {
 function addLog(entry) {
   entry.group = limit?.resetAt > entry.time ? limit.start : entry.time;
   entry.left = limit?.left;
+  entry.max = limit?.max;
   const log = [...readLog(), entry];
   const groups = [...new Set(log.map(item => item.group))].sort((a, b) => b - a).slice(0, 3);
   localStorage.setItem('log', JSON.stringify(log.filter(item => groups.includes(item.group))));
@@ -289,7 +357,7 @@ function showLog() {
       if (item.detail) what.append(el('div', 'log-detail', item.detail));
       if (item.error) what.append(el('div', 'error', item.error));
       let cost = item.cost === 1 ? '1 request' : item.cost + ' requests';
-      if (item.left !== undefined) cost += `, ${item.left} left`;
+      if (item.left !== undefined) cost += `, ${item.left}/${item.max || 30} left`;
       row.append(el('span', 'log-time', clock(item.time)), what, el('span', 'log-cost', cost));
       $('log-list').append(row);
     }
@@ -309,10 +377,15 @@ function hasSomeLeft() {
   return limit?.left > 0 && Date.now() < limit.resetAt;
 }
 
+function limitError() {
+  return Object.assign(new Error(limitMessage()), { limited: true });
+}
+
 function limitMessage() {
   const seconds = Math.max(1, Math.ceil((limitedUntil - Date.now()) / 1000));
   const reason = tooFast ? 'AniList blocked you for sending requests too fast.' : 'You hit the AniList API limit.';
-  return `${reason} Try again in ${seconds}s.`;
+  const likes = document.querySelector('.like:disabled') ? ' Your waiting likes will be sent after that.' : '';
+  return `${reason} Try again in ${seconds}s.${likes}`;
 }
 
 // without the seconds, for text that stays on screen
@@ -322,7 +395,7 @@ function failReason(err) {
 }
 
 function startLimit(seconds, fast = false) {
-  limitedUntil = Date.now() + seconds * 1000;
+  limitedUntil = Date.now() + (seconds + 1) * 1000; // 1 more to not be too early
   tooFast = fast;
   if (!fast) {
     const start = limit?.resetAt > Date.now() ? limit.start : Date.now();
@@ -381,6 +454,7 @@ function logout() {
   viewedName = '';
   history.replaceState(null, '', location.pathname);
   loadId++;
+  setUpcoming(0);
   showPage();
 }
 
@@ -457,6 +531,9 @@ async function loadMore() {
   $('more').hidden = false;
   $('feed-note').textContent = '';
 
+  const requestsAfter = count => Math.ceil((amount - count) / 50) + (settings.ratings ? 1 : 0);
+  setUpcoming(requestsAfter(0));
+
   const countBefore = cards.length;
   let loaded = 0;
   let hasMore = true;
@@ -470,8 +547,9 @@ async function loadMore() {
       if (id !== loadId) return; // feed was changed or refreshed meanwhile
       const next = Math.min(loaded + 50, amount);
       $('more').textContent = amount > 50 ? `Loading ${next}/${amount}...` : 'Loading...';
+      setUpcoming(requestsAfter(next));
       const logId = Date.now();
-      const data = await api({ label: `Load posts, ${next}/${amount}`, id: logId }, FEED_QUERY, {
+      const data = await api({ label: `Load posts, ${next}/${amount}`, id: logId, loadId: id }, FEED_QUERY, {
         perPage: next - loaded,
         types,
         following: following || undefined,
@@ -498,6 +576,7 @@ async function loadMore() {
     if (err.noUser) $('profile-user').replaceChildren(); // nobody to link to
   }
   $('more').disabled = false;
+  setUpcoming(0);
   loadRatings();
 }
 
@@ -595,6 +674,7 @@ function saveHome() {
 function restoreHome() {
   if (!homeFeed?.cards.length || homeFeed.filters !== settings.scope + settings.type) return false;
   loadId++;
+  setUpcoming(0);
   ({ cards, seen, before, waiting } = homeFeed);
   fetching = [];
   $('scope').disabled = settings.type === 'messages';
@@ -928,7 +1008,7 @@ function makeLikeButton(item, type, error) {
     error.textContent = '';
     try {
       // only change the button to what anilist says it is now
-      const data = await api(info, LIKE_QUERY, { id: item.id, type });
+      const data = await api(info, LIKE_QUERY, { id: item.id, type }, true);
       if (typeof data.ToggleLikeV2?.isLiked !== 'boolean') throw new Error('AniList returned an empty response.');
       item.isLiked = data.ToggleLikeV2.isLiked;
       item.likeCount = data.ToggleLikeV2.likeCount ?? item.likeCount;
@@ -1148,6 +1228,11 @@ setupCheckbox('hideUnlikeable', () => {
   document.body.classList.toggle('hide-unlikeable', settings.hideUnlikeable);
   $('unlikeable').disabled = settings.hideUnlikeable; // nothing to highlight
   layoutFeed(); // so collage doesn't have gaps
+});
+setupCheckbox('hideOwn', () => {
+  document.body.classList.toggle('hide-own', settings.hideOwn);
+  $('highlight').disabled = settings.hideOwn;
+  layoutFeed();
 });
 setupCheckbox('disableLinks', () => {}); // checked when something is clicked
 setupCheckbox('ratings', () => {

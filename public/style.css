@@ -188,7 +188,7 @@ header h1 img {
   align-items: center;
   justify-content: flex-end;
   gap: 0.8rem;
-  width: 36rem; /* room for the spinner and the extra number, so nothing moves when they show up */
+  width: 32rem; /* room for the spinner, so nothing moves when it shows up */
   padding: 0 0.8rem;
   border: 0;
   background: none;
@@ -406,7 +406,7 @@ main {
 
 /* posts you haven't liked yet */
 .outline-unliked .activity:has(> .post > .like:not(.liked)) {
-  outline: 2px solid #9c7e00;
+  outline: 2px solid #d9b100;
 }
 
 /* people who can't get likes, with a red outline instead of yellow */
@@ -424,7 +424,8 @@ main {
 }
 
 /* someone's own page still shows their posts */
-.hide-unlikeable:not(.on-profile) .unlikeable {
+.hide-unlikeable:not(.on-profile) .unlikeable,
+.hide-own:not(.on-profile) .mine {
   display: none;
 }
 
