@@ -125,6 +125,9 @@
             <label title="Shows the score when someone completes, rewatches, rereads, or drops something. Costs about 1 extra request each time posts load">
               <input id="ratings" type="checkbox"> Ratings <span class="note">(uses extra API requests)</span>
             </label>
+            <label title="Shows the format, status, year, score, and genres on every anime and manga link. Costs about 1 extra request each time posts load, if there are new ones. When off, only the ones that are free to get have it">
+              <input id="cardDetails" type="checkbox"> Anime and manga details <span class="note">(uses extra API requests)</span>
+            </label>
             <label title="Long text posts and messages get a Show more button. Turn this off to always show all of them"><input id="shorten" type="checkbox"> Shorten long posts</label>
             <label title="Clicking names, titles, and pictures in posts does nothing, so you can't open them by accident"><input id="disableLinks" type="checkbox"> Disable links</label>
           </div>
@@ -136,6 +139,7 @@
             Refresh
           </button>
         </div>
+        <span id="check-error" class="error" role="status"></span>
       </div>
 
       <div id="feed"></div>

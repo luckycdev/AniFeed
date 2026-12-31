@@ -38,6 +38,7 @@ const settings = {
   perPage: '50',
   view: 'list',
   ratings: false,
+  cardDetails: false,
   highlight: true,
   outline: true,
   unlikeable: true,
@@ -112,6 +113,19 @@ query ($page: Int, $users: [Int], $media: [Int]) {
     }
   }
 }`;
+
+// info for anime and manga cards. added to other requests, so most of them don't cost any
+const CARDS_QUERY = `
+  cards: Page(perPage: 50) {
+    media(id_in: $cards) {
+      id format status season seasonYear averageScore genres
+      title { userPreferred }
+      startDate { year }
+    }
+  }
+}`;
+
+const ONLY_CARDS_QUERY = `query ($cards: [Int]) {${CARDS_QUERY}`;
 
 const REPLY_FIELDS = `id createdAt text ${LIKE_FIELDS} user { id name siteUrl avatar { medium } }`;
 
@@ -281,14 +295,23 @@ async function sendAndLog(info, query, variables, keepTrying) {
     if (!keepTrying) addLog({ time, ...info, cost: 0, error: tooFast ? 'Not sent, AniList is blocking requests' : 'Not sent, over the API limit' });
     throw limitError();
   }
+  const ids = query.startsWith('\nquery (') ? missingCards().filter(id => !notFree.has(id)) : [];
+  if (ids.length) {
+    query = query.replace('query (', 'query ($cards: [Int], ').replace(/}$/, CARDS_QUERY);
+    variables = { ...variables, cards: ids };
+  }
   try {
     const data = await sendRequest(query, variables);
     addLog({ time, ...info, cost: 1 });
+    if (ids.length) saveCards(ids, data.cards?.media || []);
     return data;
   } catch (err) {
+    // in case the cards are why it failed, so trying again works
+    if (!err.limited) ids.forEach(id => notFree.add(id));
     const reason = err.tooManyLikes ? 'Too many likes' : tooFast ? 'Sent too many requests too fast' : 'Hit the API limit';
     const list = counts => counts.map(({ count, name }) => `${count} in ${name}`).join(', ');
     let detail;
+    if (ids.length) detail = `Also asked for ${ids.length} anime and manga details`;
     if (err.limited) detail = `${err.answer}. Sent ${list(sentCounts())}. Liked ${list(likeCounts())}`;
     addLog({ time, ...info, cost: 1, error: err.limited ? reason : err.message, detail });
     throw err;
@@ -679,6 +702,7 @@ function loadFeed() {
   if (cards.length && Date.now() >= limitedUntil && Date.now() >= likesPausedUntil) $('banner').hidden = true;
   loadId++;
   $('check-new').textContent = 'Check new';
+  $('check-error').textContent = '';
   seen = new Set();
   waiting = [];
   fetching = [];
@@ -799,7 +823,7 @@ async function loadMore() {
   }
   setFeedBusy(false);
   setUpcoming(0);
-  loadRatings();
+  loadRatings().then(loadCards); // the ratings request can bring some of the cards too
 }
 
 // adds posts from after the feed was loaded to the top. it loads 50 at a time until it finds one
@@ -815,6 +839,7 @@ async function checkNew() {
 
   setFeedBusy(true);
   $('check-new').textContent = 'Checking...';
+  $('check-error').textContent = '';
   try {
     const userId = await getUserId();
     const person = viewedName ? await getPerson(viewedName) : null;
@@ -848,9 +873,10 @@ async function checkNew() {
   } catch (err) {
     if (id !== loadId) return;
     result = "Couldn't check";
+    $('check-error').textContent = `Couldn't check for new posts, try again. (${failReason(err)})`;
   }
   setFeedBusy(false);
-  loadRatings();
+  loadRatings().then(loadCards);
   $('check-new').textContent = result;
   clearTimeout(checkTimer);
   checkTimer = setTimeout(() => { $('check-new').textContent = 'Check new'; }, 4000);
@@ -874,9 +900,16 @@ function removeReplaced({ list }) {
 }
 
 // likes that changed on a post that's already in the feed
-function updateCard({ id, isLiked, likeCount, likes }) {
+function updateCard({ id, isLiked, likeCount, likes, replyCount, isLocked, text }) {
   const card = cards.find(item => item.activity.id === id);
-  if (!card || card.querySelector('.post > .like').disabled) return;
+  if (!card) return;
+  Object.assign(card.activity, { replyCount, isLocked });
+  card.syncReplies();
+  if (text !== card.activity.text) { // it was edited
+    card.activity.text = text;
+    card.syncText();
+  }
+  if (card.querySelector('.post > .like').disabled) return;
   likeChanges.set(id, { isLiked, likeCount, likes });
   card.syncLike();
 }
@@ -1235,6 +1268,91 @@ function keepInPlace({ card, top }, tries = 5) {
   if (tries > 1) requestAnimationFrame(() => keepInPlace({ card, top }, tries - 1));
 }
 
+// ---- anime and manga cards ----
+
+const CARD_NAMES = { TV: 'TV', OVA: 'OVA', ONA: 'ONA', TV_SHORT: 'TV Short', NOVEL: 'Light Novel' };
+const WEEK = 7 * DAY;
+const noCardInfo = new Set(); // deleted ones, so they aren't asked for every time
+const notFree = new Set(); // were in a request that failed, so they only get asked for separately
+let cardInfo = {};
+let loadingCards = false;
+try {
+  const saved = JSON.parse(localStorage.getItem('cardInfo')) || {};
+  cardInfo = Object.fromEntries(Object.entries(saved).filter(([, info]) => Date.now() - info.time < WEEK));
+} catch {}
+
+function cardId(card) {
+  return Number(card.href.match(/\/(?:anime|manga)\/(\d+)/)[1]);
+}
+
+// NOT_YET_RELEASED -> Not Yet Released
+function cardName(value) {
+  return CARD_NAMES[value] || value.toLowerCase().replace(/_/g, ' ').replace(/\b\w/g, letter => letter.toUpperCase());
+}
+
+function fillCard(card) {
+  const info = cardInfo[cardId(card)];
+  if (!info) return;
+  const small = card.querySelector('small');
+  if (info.title) card.querySelector('strong').textContent = info.title;
+  if (info.about) small.textContent = info.about;
+  if (info.genres) {
+    const box = el('span', 'media-info');
+    small.replaceWith(box);
+    box.append(small, el('small', 'genres', info.genres));
+  }
+  card.classList.add('filled');
+}
+
+// the ones on the page that have no info yet
+function missingCards() {
+  const ids = new Set();
+  document.querySelectorAll('.media-card:not(.filled)').forEach(card => {
+    fillCard(card);
+    const id = cardId(card);
+    if (!card.classList.contains('filled') && !noCardInfo.has(id)) ids.add(id);
+  });
+  return [...ids].slice(0, 50);
+}
+
+// asks for the ones that are still missing, usually 1 request. only if the setting is on
+async function loadCards() {
+  if (!settings.cardDetails || loadingCards) return;
+  loadingCards = true;
+  try {
+    for (let ids = missingCards(); ids.length; ids = missingCards()) {
+      const data = await api({ label: 'Load anime and manga details', loadId }, ONLY_CARDS_QUERY, { cards: ids });
+      saveCards(ids, data.cards.media);
+    }
+  } catch {} // it's in the log, and they get asked for again with the next request
+  loadingCards = false;
+}
+
+function saveCards(ids, media) {
+  for (const item of media) {
+    const when = item.season && item.seasonYear ? `${cardName(item.season)} ${item.seasonYear}` : item.startDate?.year;
+    const about = [item.format && cardName(item.format), item.status && cardName(item.status), when,
+      item.averageScore && `${item.averageScore}%`];
+    cardInfo[item.id] = {
+      title: item.title?.userPreferred,
+      about: about.filter(Boolean).join(' · '),
+      genres: (item.genres || []).join(', '),
+      time: Date.now(),
+    };
+  }
+  ids.filter(id => !cardInfo[id]).forEach(id => noCardInfo.add(id));
+  document.querySelectorAll('.media-card:not(.filled)').forEach(fillCard);
+
+  // only the newest 1000 are kept, and scores change so ask again after a week
+  const newest = Object.entries(cardInfo)
+    .filter(([, info]) => Date.now() - info.time < WEEK)
+    .sort((a, b) => b[1].time - a[1].time)
+    .slice(0, 1000);
+  try {
+    localStorage.setItem('cardInfo', JSON.stringify(Object.fromEntries(newest)));
+  } catch {} // storage is full, they still work until you refresh
+}
+
 // ---- ratings ----
 
 const RATED = ['completed', 'rewatched', 'reread', 'dropped'];
@@ -1385,6 +1503,7 @@ function makeActivity(activity) {
   const top = el('div', 'top');
 
   const time = link(activity.siteUrl, timeAgo(activity.createdAt), 'time');
+  time.dataset.at = activity.createdAt;
   time.title = new Date(activity.createdAt * 1000).toLocaleString();
   const names = el('div', 'names');
   names.append(link(activity.user.siteUrl, activity.user.name));
@@ -1396,8 +1515,18 @@ function makeActivity(activity) {
   body.append(top);
 
   if (isText) {
-    const text = makeText(activity.text);
-    body.append(text, makeShowMore(text));
+    let text = makeText(activity.text);
+    let showMore = makeShowMore(text);
+    body.append(text, showMore);
+    card.syncText = () => {
+      const newText = makeText(activity.text);
+      const button = makeShowMore(newText);
+      if (text.classList.contains('full')) button.click();
+      text.replaceWith(newText);
+      showMore.replaceWith(button);
+      text = newText;
+      showMore = button;
+    };
   } else {
     const line = el('p', 'progress', listText(activity));
     if (activity.media) {
@@ -1429,7 +1558,9 @@ function makeActivity(activity) {
   const open = link(activity.siteUrl, '', 'open');
   open.title = 'Open this post on AniList';
   open.append(icon('M14 4h6v6M20 4l-9 9M18 14v6H4V6h6'), 'AniList');
-  actions.append(open, makeRepliesButton(activity, card), error);
+  const replies = makeRepliesButton(activity, card);
+  card.syncReplies = replies.sync;
+  actions.append(open, replies, error);
   body.append(actions);
   const like = makeLikeButton(activity, 'ACTIVITY', error);
   card.activity = activity;
@@ -1451,6 +1582,7 @@ function mentionsYou(text) {
 
 function makeText(markdown) {
   const text = renderMarkdown(markdown || '');
+  text.querySelectorAll('.media-card').forEach(fillCard);
   text.className = 'markdown';
   text.querySelectorAll('video').forEach(video => videoObserver.observe(video));
   return text;
@@ -1577,6 +1709,10 @@ function makeRepliesButton(activity, card) {
     update();
   };
 
+  button.sync = () => {
+    if (!button.disabled) update();
+  };
+
   update();
   return button;
 }
@@ -1615,6 +1751,7 @@ function makeReplies(activity, updateCount) {
       page++;
       more.textContent = 'Show more replies';
       more.hidden = !pageInfo.hasNextPage;
+      setTimeout(loadCards); // after they are on the page
     } catch (err) {
       note.textContent = "Couldn't load replies. " + err.message;
       more.textContent = 'Try again';
@@ -1690,6 +1827,7 @@ function makeReply(reply) {
   const top = el('div', 'top');
   const error = el('span', 'error');
   const time = link(reply.siteUrl, timeAgo(reply.createdAt), 'time');
+  time.dataset.at = reply.createdAt;
   time.title = new Date(reply.createdAt * 1000).toLocaleString();
   top.append(userPicture(reply.user), link(reply.user.siteUrl, reply.user.name, 'name'),
     time, makeLikeButton(reply, 'ACTIVITY_REPLY', error));
@@ -1763,11 +1901,19 @@ function timeAgo(seconds) {
   return Math.floor(diff / 86400) + 'd ago';
 }
 
+// so "5m ago" doesn't stay that forever
+function updateTimes() {
+  document.querySelectorAll('.time[data-at]').forEach(time => {
+    const text = timeAgo(Number(time.dataset.at));
+    if (time.textContent !== text) time.textContent = text;
+  });
+}
+
 // ---- media preview ----
 
-// hovering an anime/manga card shows the whole preview image
+// hovering an anime/manga card shows the whole preview image, or only the genres if the details setting is on
 function showPreview(event) {
-  const card = event.target.closest?.('.media-card');
+  const card = event.target.closest?.(settings.cardDetails ? '.media-card:not(.filled)' : '.media-card');
   const img = card?.querySelector('img');
   $('preview').hidden = !img;
   if (!img) return;
@@ -1836,6 +1982,10 @@ setupCheckbox('ratings', () => {
   document.body.classList.toggle('hide-ratings', !settings.ratings);
   $('ratings-banner').hidden = true;
   loadRatings();
+});
+setupCheckbox('cardDetails', () => {
+  document.body.classList.toggle('card-details', settings.cardDetails);
+  loadCards();
 });
 
 setupControl('scope', 'scope');
@@ -1923,6 +2073,7 @@ window.addEventListener('popstate', showRoute);
 
 showLimit();
 setInterval(showLimit, 1000);
+setInterval(updateTimes, 60000);
 // another tab used some requests
 window.addEventListener('storage', event => {
   if (event.key !== 'limit' || !event.newValue) return;

@@ -537,6 +537,15 @@ main {
   margin-left: auto;
 }
 
+#check-error {
+  flex-basis: 100%;
+  text-align: right;
+}
+
+#check-error:empty {
+  display: none;
+}
+
 .controls button svg {
   width: 1.6rem;
   height: 1.6rem;
@@ -1150,6 +1159,31 @@ footer {
   color: #7f93a8;
 }
 
+/* genres show on hover if the setting is on, both are in the same spot so the size stays the same */
+.media-info {
+  display: grid;
+}
+
+.media-info small {
+  grid-area: 1 / 1;
+  min-width: 0;
+}
+
+.media-info .genres {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.media-card .genres,
+.card-details .media-card:hover small:has(+ .genres) {
+  visibility: hidden;
+}
+
+.card-details .media-card:hover .genres {
+  visibility: visible;
+}
+
 /* the cover is the right side of the preview image */
 .media-cover {
   position: relative;
@@ -1170,7 +1204,7 @@ footer {
 #preview {
   position: fixed;
   z-index: 2;
-  width: 48rem;
+  width: 32rem;
   max-width: calc(100% - 1.6rem);
   aspect-ratio: 1200 / 630;
   border-radius: 0.6rem;
