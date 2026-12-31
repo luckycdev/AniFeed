@@ -45,6 +45,7 @@ const settings = {
   hideOwn: false,
   mentions: true,
   countUnliked: true,
+  shorten: true,
   disableLinks: false,
   ...JSON.parse(localStorage.getItem('settings') || '{}'),
 };
@@ -672,6 +673,7 @@ function showPage() {
 // start over from the newest post
 function loadFeed() {
   showTitle();
+  $('shorten').disabled = settings.type === 'list';
   // your messages are the same for both feeds
   $('scope').disabled = ['messages', 'fromYou'].includes(feedType());
   if (cards.length && Date.now() >= limitedUntil && Date.now() >= likesPausedUntil) $('banner').hidden = true;
@@ -991,6 +993,7 @@ function showProfile(person = people.get(viewedName.toLowerCase())) {
   $('type').querySelector('[value=messages]').textContent = viewedName ? 'Messages to them' : 'Messages to you';
   $('type').querySelector('[value=allMessages]').hidden = Boolean(viewedName);
   $('type').value = feedType();
+  $('shorten').disabled = settings.type === 'list'; // no text to shorten
   showTitle();
   $('profile-user').replaceChildren();
   $('profile-user').href = person?.siteUrl || 'https://anilist.co/user/' + encodeURIComponent(viewedName);
@@ -1394,7 +1397,7 @@ function makeActivity(activity) {
 
   if (isText) {
     const text = makeText(activity.text);
-    body.append(text, makeShowAll(text));
+    body.append(text, makeShowMore(text));
   } else {
     const line = el('p', 'progress', listText(activity));
     if (activity.media) {
@@ -1453,12 +1456,14 @@ function makeText(markdown) {
   return text;
 }
 
-// long posts are cut off in collage view, this opens them
-function makeShowAll(text) {
-  const button = el('button', 'show-all', 'Show all');
+// long posts are cut off if the setting is on, this opens them
+function makeShowMore(text) {
+  const button = el('button', 'show-more', 'Show more');
   button.onclick = () => {
-    const open = text.classList.toggle('open');
-    button.textContent = open ? 'Show less' : 'Show all';
+    const full = text.classList.toggle('full');
+    button.textContent = full ? 'Show less' : 'Show more';
+    // the top of a long post can be way above the screen when it gets short again
+    if (!full) button.closest('.activity').scrollIntoView({ block: 'nearest' });
   };
   cutObserver.observe(text);
   return button;
@@ -1466,7 +1471,7 @@ function makeShowAll(text) {
 
 const cutObserver = new ResizeObserver(entries => {
   for (const { target } of entries) {
-    if (!target.classList.contains('open')) target.classList.toggle('cut', target.scrollHeight > target.clientHeight + 1);
+    if (!target.classList.contains('full')) target.classList.toggle('cut', target.scrollHeight > target.clientHeight + 1);
   }
 });
 
@@ -1821,6 +1826,10 @@ setupCheckbox('hideOwn', () => {
   layoutFeed();
 });
 setupCheckbox('countUnliked', showCounts);
+setupCheckbox('shorten', () => {
+  document.body.classList.toggle('shorten', settings.shorten);
+  layoutFeed(); // the heights changed
+});
 setupCheckbox('disableLinks', () => {}); // checked when something is clicked
 setupCheckbox('ratings', () => {
   // loaded ratings are only hidden, so turning it back on is free
