@@ -1159,7 +1159,7 @@ footer {
   color: #7f93a8;
 }
 
-/* genres show on hover if the setting is on, both are in the same spot so the size stays the same */
+/* genres show on hover, both are in the same spot so the size stays the same */
 .media-info {
   display: grid;
 }
@@ -1175,13 +1175,9 @@ footer {
   white-space: nowrap;
 }
 
-.media-card .genres,
-.card-details .media-card:hover small:has(+ .genres) {
+.media-card:not(:hover) .genres,
+.media-card:hover small:has(+ .genres) {
   visibility: hidden;
-}
-
-.card-details .media-card:hover .genres {
-  visibility: visible;
 }
 
 /* the cover is the right side of the preview image */

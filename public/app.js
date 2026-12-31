@@ -1911,9 +1911,9 @@ function updateTimes() {
 
 // ---- media preview ----
 
-// hovering an anime/manga card shows the whole preview image, or only the genres if the details setting is on
+// hovering an anime/manga card shows the whole preview image, but only if it has no details
 function showPreview(event) {
-  const card = event.target.closest?.(settings.cardDetails ? '.media-card:not(.filled)' : '.media-card');
+  const card = event.target.closest?.('.media-card:not(.filled)');
   const img = card?.querySelector('img');
   $('preview').hidden = !img;
   if (!img) return;
@@ -1983,10 +1983,7 @@ setupCheckbox('ratings', () => {
   $('ratings-banner').hidden = true;
   loadRatings();
 });
-setupCheckbox('cardDetails', () => {
-  document.body.classList.toggle('card-details', settings.cardDetails);
-  loadCards();
-});
+setupCheckbox('cardDetails', loadCards);
 
 setupControl('scope', 'scope');
 setupControl('type', 'type');
